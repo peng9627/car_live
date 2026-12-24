@@ -1,0 +1,4 @@
+<resources>
+    <usb-accessory manufacturer="Baidu" model="CarLife" />
+    <usb-accessory manufacturer="baidu" model="CarLife" />
+</resources>

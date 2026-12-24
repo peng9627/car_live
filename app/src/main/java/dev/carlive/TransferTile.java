@@ -1,0 +1,40 @@
+package dev.carlive;
+
+import android.service.quicksettings.Tile;
+import android.service.quicksettings.TileService;
+import android.widget.Toast;
+
+public final class TransferTile extends TileService {
+    private DriveService desktop() {
+        DriveService service = DriveService.current;
+        if (service == null || service.board == null || !service.panels.ready()) return null;
+        return service;
+    }
+
+    @Override public void onStartListening() {
+        Tile tile = getQsTile();
+        if (tile == null) return;
+        boolean ready = desktop() != null;
+        tile.setState(ready ? Tile.STATE_INACTIVE : Tile.STATE_UNAVAILABLE);
+        tile.setSubtitle(ready ? "当前应用" : "需开启独立副屏");
+        tile.updateTile();
+    }
+
+    @Override public void onClick() {
+        DriveService service = desktop();
+        if (service == null || isLocked()) {
+            Toast.makeText(this, "请解锁手机并开启独立副屏", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String task = service.panels.visibleTask();
+        if (task != null) {
+            for (Catalog.Entry entry : service.catalog.items) {
+                if (task.endsWith(":" + entry.pkg())) {
+                    service.board.move(task);
+                    return;
+                }
+            }
+        }
+        Toast.makeText(this, "没有唯一可移动的前台应用，请在行屏中选择任务", Toast.LENGTH_SHORT).show();
+    }
+}

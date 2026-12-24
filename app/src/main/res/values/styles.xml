@@ -1,0 +1,11 @@
+<resources>
+    <string name="left_slot">左  ·  %1$s</string>
+    <string name="right_slot">右  ·  %1$s</string>
+    <string name="panel_dpi">密度  %1$d DPI</string>
+    <style name="Console" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#10151E</item>
+        <item name="android:colorAccent">#87ECD2</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+    <string name="gestures">仅在主动共享整个手机屏幕并连接车机期间，将车机的触摸转为手机手势。不会读取窗口文本。请仅对可信车机开启。</string>
+</resources>
