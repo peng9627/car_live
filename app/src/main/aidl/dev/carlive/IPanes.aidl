@@ -14,4 +14,7 @@ interface IPanes {
     boolean move(int slot, String task) = 7;
     void releaseAll() = 8;
     String visibleTask() = 9;
+    int capabilities() = 10;
+    String capabilityMessage() = 11;
+    void background(int slot) = 12;
 }

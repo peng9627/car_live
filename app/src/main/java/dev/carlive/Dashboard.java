@@ -23,6 +23,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.function.IntConsumer;
 
 final class Dashboard extends FrameLayout {
@@ -53,7 +54,7 @@ final class Dashboard extends FrameLayout {
     private record Hit(RectF area, Runnable action) {}
 
     public Dashboard(Context context) {
-        this(context, new Catalog(context), null, null);
+        this(context, Catalog.shared(context), null, null);
     }
 
     Dashboard(Context context, Catalog catalog, PanelConnection panels, IntConsumer media) {
@@ -91,22 +92,50 @@ final class Dashboard extends FrameLayout {
         invalidate();
     }
 
-    void home() { mode = HOME; showMode(); }
+    void home() {
+        backgroundVisibleTasks();
+        mode = HOME;
+        showMode();
+    }
 
     private void openDrawer() { drawer(active); }
 
     void drawer(int target) {
+        backgroundVisibleTasks();
         active = target;
         page = 0;
         mode = APPS;
         showMode();
     }
 
-    void back() {
-        if (mode != WORK || !panels.key(active, false)) home();
+    private void backgroundVisibleTasks() {
+        if (panels == null || mode != WORK) return;
+        if (split) {
+            panels.background(0);
+            panels.background(1);
+        } else {
+            panels.background(active);
+        }
     }
 
-    boolean paste() { return mode == WORK && panels.key(active, true); }
+    void back() {
+        if (mode != WORK) {
+            home();
+            return;
+        }
+        int slot = active;
+        panels.key(slot, false, success -> post(() -> {
+            if (slot == active && !Boolean.TRUE.equals(success)) home();
+        }));
+    }
+
+    void paste(java.util.function.Consumer<Boolean> callback) {
+        if (mode != WORK) {
+            if (callback != null) callback.accept(false);
+            return;
+        }
+        panels.key(active, true, callback);
+    }
 
     private void playPause() { media.accept(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE); }
 
@@ -126,6 +155,7 @@ final class Dashboard extends FrameLayout {
         slots[slot].choose(entry.component(), null);
         mode = WORK;
         showMode();
+        attachVisible();
     }
 
     void scene() {
@@ -143,6 +173,7 @@ final class Dashboard extends FrameLayout {
         split = true;
         active = 0;
         showMode();
+        attachVisible();
     }
 
     void move(String task) {
@@ -150,6 +181,7 @@ final class Dashboard extends FrameLayout {
         slots[active].choose(null, task);
         mode = WORK;
         showMode();
+        attachVisible();
     }
 
     void layoutMode() {
@@ -163,7 +195,13 @@ final class Dashboard extends FrameLayout {
     void refresh() {
         requestLayout();
         invalidate();
-        for (Window window : slots) if (window != null && window.isShown()) window.attach();
+        attachVisible();
+    }
+
+    private void attachVisible() {
+        for (Window window : slots) {
+            if (window != null && window.isShown()) window.attach();
+        }
     }
 
     private void showMode() {
@@ -198,6 +236,11 @@ final class Dashboard extends FrameLayout {
     private final class Window extends SurfaceView implements SurfaceHolder.Callback {
         final int slot;
         String pendingApp, task;
+        private long attachRequest;
+        private final Runnable retry = () -> {
+            if (isShown()) attach();
+        };
+
         Window(Context context, int slot) {
             super(context);
             this.slot = slot;
@@ -205,20 +248,52 @@ final class Dashboard extends FrameLayout {
         }
 
         void choose(String component, String move) {
+            attachRequest++;
+            removeCallbacks(retry);
             pendingApp = component;
             task = move;
             if (isShown()) attach();
         }
 
         void attach() {
+            removeCallbacks(retry);
             if (!getHolder().getSurface().isValid() || getWidth() < 120 || getHeight() < 120) return;
-            panels.attach(slot, getHolder().getSurface(), getWidth(), getHeight(), catalog.dpi(), pendingApp, task);
-            pendingApp = task = null;
+            final long request = ++attachRequest;
+            final String app = pendingApp, pendingTask = task;
+            boolean queued = panels.attach(slot, getHolder().getSurface(), getWidth(), getHeight(), catalog.dpi(),
+                    app, pendingTask, attached -> {
+                        post(() -> {
+                            if (request != attachRequest) return;
+                            if (!attached) {
+                                retryLater();
+                                return;
+                            }
+                            if (!Objects.equals(app, pendingApp) || !Objects.equals(pendingTask, task)) return;
+                            pendingApp = task = null;
+                            invalidate();
+                        });
+                    });
+            if (!queued) retryLater();
+        }
+
+        private void retryLater() {
+            removeCallbacks(retry);
+            postDelayed(retry, 1500);
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            attachRequest++;
+            removeCallbacks(retry);
+            super.onDetachedFromWindow();
         }
 
         @Override public void surfaceCreated(SurfaceHolder holder) { }
         @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) { attach(); }
-        @Override public void surfaceDestroyed(SurfaceHolder holder) { panels.detach(slot); }
+        @Override public void surfaceDestroyed(SurfaceHolder holder) {
+            attachRequest++;
+            removeCallbacks(retry);
+            panels.detach(slot);
+        }
 
         @Override public boolean onTouchEvent(MotionEvent event) {
             active = slot;

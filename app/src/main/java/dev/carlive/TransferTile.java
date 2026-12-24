@@ -2,9 +2,13 @@ package dev.carlive;
 
 import android.service.quicksettings.Tile;
 import android.service.quicksettings.TileService;
+import android.os.Handler;
+import android.os.Looper;
 import android.widget.Toast;
 
 public final class TransferTile extends TileService {
+    private final Handler main = new Handler(Looper.getMainLooper());
+
     private DriveService desktop() {
         DriveService service = DriveService.current;
         if (service == null || service.board == null || !service.panels.ready()) return null;
@@ -26,15 +30,16 @@ public final class TransferTile extends TileService {
             Toast.makeText(this, "请解锁手机并开启独立副屏", Toast.LENGTH_SHORT).show();
             return;
         }
-        String task = service.panels.visibleTask();
-        if (task != null) {
-            for (Catalog.Entry entry : service.catalog.items) {
-                if (task.endsWith(":" + entry.pkg())) {
-                    service.board.move(task);
-                    return;
+        service.panels.visibleTask(task -> main.post(() -> {
+            if (task != null) {
+                for (Catalog.Entry entry : service.catalog.items) {
+                    if (task.endsWith(":" + entry.pkg())) {
+                        service.board.move(task);
+                        return;
+                    }
                 }
             }
-        }
-        Toast.makeText(this, "没有唯一可移动的前台应用，请在行屏中选择任务", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "没有唯一可移动的前台应用，请在行屏中选择任务", Toast.LENGTH_SHORT).show();
+        }));
     }
 }

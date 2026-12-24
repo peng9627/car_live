@@ -12,6 +12,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 final class Catalog {
+    private static volatile Catalog cached;
+    private static volatile Context cachedContext;
     static final String LEFT = "left", RIGHT = "right";
     static final String RATIO = "ratio", DENSITY = "dpi", NORMALIZED = "normalized";
     static final String PCM = "pcm", MIRROR = "mirror", ALT_KEYS = "alt_keys";
@@ -31,6 +33,19 @@ final class Catalog {
             if (!app.activityInfo.exported || app.activityInfo.packageName.equals(context.getPackageName())) continue;
             String name = new ComponentName(app.activityInfo.packageName, app.activityInfo.name).flattenToString();
             items.add(new Entry(name, app.loadLabel(manager).toString(), app.loadIcon(manager)));
+        }
+    }
+
+    static Catalog shared(Context context) {
+        Context app = context.getApplicationContext();
+        Catalog current = cached;
+        if (current != null && cachedContext == app) return current;
+        synchronized (Catalog.class) {
+            if (cached == null || cachedContext != app) {
+                cached = new Catalog(app);
+                cachedContext = app;
+            }
+            return cached;
         }
     }
 

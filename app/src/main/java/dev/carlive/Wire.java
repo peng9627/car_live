@@ -4,7 +4,11 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 
 final class Wire {
     static final int CMD = 1, VIDEO = 2, MEDIA = 3, TTS = 4, VOICE = 5, TOUCH = 6;
@@ -15,10 +19,24 @@ final class Wire {
     record Packet(int id, int timestamp, byte[] data) {
         int channel() { return id >>> 16; }
 
+        int encodedSize(boolean accessory) {
+            return headerSize(channel()) + data.length + (accessory ? 8 : 0);
+        }
+
+        boolean fits(boolean accessory) {
+            int channel = channel();
+            if (channel < 1 || channel > 7 || data == null) return false;
+            int header = headerSize(channel);
+            return data.length <= MAX_PACKET - header
+                    && (header != 8 || data.length <= 65535)
+                    && (!accessory || encodedSize(true) <= MAX_PACKET);
+        }
+
         byte[] encode(boolean accessory) {
             int channel = channel();
+            if (data == null) throw new IllegalArgumentException("帧内容为空");
             int header = headerSize(channel);
-            if (data.length > MAX_PACKET - header || (header == 8 && data.length > 65535)) {
+            if (channel < 1 || channel > 7 || !fits(accessory)) {
                 throw new IllegalArgumentException("帧超长");
             }
             int size = header + data.length;
@@ -45,7 +63,8 @@ final class Wire {
         int stamp = header == 8 ? input.readUnsignedShort() : input.readInt();
         int id = input.readInt();
         if ((id >>> 16) != channel || length < 0 || length > MAX_PACKET - header
-                || (accessory && length + header != outer)) throw new IOException("通道或长度无效");
+                || (accessory && length + header != outer)
+                || (header == 8 && length > 65535)) throw new IOException("通道或长度无效");
         byte[] data = new byte[length];
         input.readFully(data);
         return new Packet(id, stamp, data);
@@ -92,6 +111,11 @@ final class Wire {
             throw new IOException("字段被截断");
         }
 
+        private static void skip(ByteBuffer buffer, int length) throws IOException {
+            if (length < 0 || length > buffer.remaining()) throw new IOException("字段长度无效");
+            buffer.position(buffer.position() + length);
+        }
+
         static int[] fields(byte[] data) throws IOException {
             int[] fields = {-1, -1, -1, -1, -1, -1};
             ByteBuffer buffer = ByteBuffer.wrap(data);
@@ -104,16 +128,102 @@ final class Wire {
                     if (field < fields.length) fields[field] = value;
                     continue;
                 }
-                int skip = switch (tag & 7) {
-                    case 1 -> 8;
-                    case 2 -> next(buffer);
-                    case 5 -> 4;
+                switch (tag & 7) {
+                    case 1 -> skip(buffer, 8);
+                    case 2 -> skip(buffer, next(buffer));
+                    case 5 -> skip(buffer, 4);
                     default -> throw new IOException("未知字段类型");
-                };
-                if (skip < 0 || skip > buffer.remaining()) throw new IOException("字段长度无效");
-                buffer.position(buffer.position() + skip);
+                }
             }
             return fields;
+        }
+
+        static int integer(byte[] data, int target) throws IOException {
+            int result = -1;
+            ByteBuffer buffer = ByteBuffer.wrap(data);
+            while (buffer.hasRemaining()) {
+                int tag = next(buffer);
+                int field = tag >>> 3;
+                if (field == 0) throw new IOException("无效字段");
+                switch (tag & 7) {
+                    case 0 -> {
+                        int value = next(buffer);
+                        if (field == target) result = value;
+                    }
+                    case 1 -> skip(buffer, 8);
+                    case 2 -> skip(buffer, next(buffer));
+                    case 5 -> skip(buffer, 4);
+                    default -> throw new IOException("未知字段类型");
+                }
+            }
+            return result;
+        }
+
+        static boolean bool(byte[] data, int target) throws IOException {
+            int value = integer(data, target);
+            return value != -1 && value != 0;
+        }
+
+        static String string(byte[] data, int target) throws IOException {
+            String result = null;
+            ByteBuffer buffer = ByteBuffer.wrap(data);
+            while (buffer.hasRemaining()) {
+                int tag = next(buffer);
+                int field = tag >>> 3;
+                if (field == 0) throw new IOException("无效字段");
+                switch (tag & 7) {
+                    case 0 -> next(buffer);
+                    case 1 -> skip(buffer, 8);
+                    case 2 -> {
+                        int length = next(buffer);
+                        if (length < 0 || length > buffer.remaining()) throw new IOException("字段长度无效");
+                        if (field == target) {
+                            ByteBuffer slice = buffer.slice();
+                            slice.limit(length);
+                            try {
+                                result = StandardCharsets.UTF_8.newDecoder()
+                                        .onMalformedInput(CodingErrorAction.REPORT)
+                                        .onUnmappableCharacter(CodingErrorAction.REPORT)
+                                        .decode(slice).toString();
+                            } catch (CharacterCodingException invalid) {
+                                throw new IOException("字段文本无效", invalid);
+                            }
+                        }
+                        buffer.position(buffer.position() + length);
+                    }
+                    case 5 -> skip(buffer, 4);
+                    default -> throw new IOException("未知字段类型");
+                }
+            }
+            return result;
+        }
+
+        static List<byte[]> messages(byte[] data, int target) throws IOException {
+            List<byte[]> result = new ArrayList<>();
+            ByteBuffer buffer = ByteBuffer.wrap(data);
+            while (buffer.hasRemaining()) {
+                int tag = next(buffer);
+                int field = tag >>> 3;
+                if (field == 0) throw new IOException("无效字段");
+                switch (tag & 7) {
+                    case 0 -> next(buffer);
+                    case 1 -> skip(buffer, 8);
+                    case 2 -> {
+                        int length = next(buffer);
+                        if (length < 0 || length > buffer.remaining()) throw new IOException("字段长度无效");
+                        if (field == target) {
+                            byte[] value = new byte[length];
+                            buffer.get(value);
+                            result.add(value);
+                        } else {
+                            buffer.position(buffer.position() + length);
+                        }
+                    }
+                    case 5 -> skip(buffer, 4);
+                    default -> throw new IOException("未知字段类型");
+                }
+            }
+            return result;
         }
     }
 }

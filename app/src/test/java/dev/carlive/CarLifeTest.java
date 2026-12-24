@@ -7,8 +7,14 @@ import org.junit.Test;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Base64;
+
+import javax.crypto.Cipher;
 
 import static org.junit.Assert.*;
 
@@ -43,6 +49,13 @@ public class CarLifeTest implements CarSession.Host {
     }
 
     private Packet latest() { return output.get(output.size() - 1); }
+
+    private Packet packet(int id) {
+        for (int index = output.size() - 1; index >= 0; index--) {
+            if (output.get(index).id() == id) return output.get(index);
+        }
+        return null;
+    }
 
     private static Packet read(int channel, byte[] bytes) throws IOException {
         return Wire.read(new DataInputStream(new ByteArrayInputStream(bytes) {
@@ -81,7 +94,7 @@ public class CarLifeTest implements CarSession.Host {
     @Test public void negotiationRequiresSupportedVersionAndValidGeometry() throws Exception {
         send(0x68008, 15);
         assertEquals(0, key);
-        send(0x18001, 10, 0);
+        send(0x18001, 5, 0);
         assertArrayEquals(new byte[]{8,2}, latest().data());
         send(0x18009);
         assertFalse(session.active());
@@ -115,13 +128,127 @@ public class CarLifeTest implements CarSession.Host {
         assertFalse(session.active());
     }
 
-    @Test public void authRequirementStopsTransmission() throws Exception {
+    @Test public void authChallengeAndResultKeepSessionAlive() throws Exception {
         start();
-        int count = output.size();
-        assertThrows(IOException.class, () -> send(0x18048));
+        session.receive(new Packet(0x18048, 0,
+                new Proto().string(1, "2.0;test-nonce").bytes()));
+        Packet answer = latest();
+        assertEquals(0x10049, answer.id());
+        assertEquals(CarCrypto.authAnswer("Car Live", "Car Live", "34", "test-nonce"),
+                Proto.string(answer.data(), 1));
+        send(0x1804a, 1);
         session.video(new byte[]{1}, 3);
+        assertEquals(0x20001, latest().id());
+        send(0x1804a, 0);
+        assertTrue(session.active());
+        session.receive(new Packet(0x18048, 0,
+                new Proto().string(1, "legacy-rsa-challenge").bytes()));
+        assertTrue(session.active());
+        assertEquals(0x20001, latest().id());
+    }
+
+    @Test public void deviceInfoUsesTheSameIdentityAsAuthentication() throws Exception {
+        send(0x18001, 2, 0);
+        Packet info = packet(0x10004);
+        assertNotNull(info);
+        assertEquals("Android", Proto.string(info.data(), 1));
+        assertEquals("Car Live", Proto.string(info.data(), 4));
+        assertEquals("Car Live", Proto.string(info.data(), 14));
+        assertEquals("34", Proto.string(info.data(), 20));
+        assertEquals(34, Proto.integer(info.data(), 21));
+        session.receive(new Packet(0x18048, 0,
+                new Proto().string(1, "2.0;same-values").bytes()));
+        assertEquals(CarCrypto.authAnswer(Proto.string(info.data(), 4), Proto.string(info.data(), 14),
+                Proto.string(info.data(), 20), "same-values"),
+                Proto.string(latest().data(), 1));
+    }
+
+    @Test public void channelAdmissionAndInitialRequestsAreSentOnce() throws Exception {
+        send(0x18001, 3, 2);
+        session.receive(new Packet(0x18027, 0,
+                new Proto().string(4, "20772104").bytes()));
+        assertEquals(0x10026, latest().id());
+        assertTrue(Proto.bool(output.get(output.size() - 3).data(), 1));
+        int count = output.size();
+        session.receive(new Packet(0x18027, 0,
+                new Proto().string(4, "20772104").bytes()));
+        assertEquals(count + 1, output.size());
+        assertEquals(0x1004b, latest().id());
+    }
+
+    @Test public void encryptionFeatureWaitsForAuthenticationAndParsesNestedEntries() throws Exception {
+        send(0x18001, 4, 1);
+        Proto feature = new Proto().number(1, 2)
+                .message(2, new Proto().string(1, "MULTI_TOUCH").number(2, 1).bytes())
+                .message(2, new Proto().string(1, "CONTENT_ENCRYPTION").number(2, 1).bytes());
+        session.receive(new Packet(0x18052, 0, feature.bytes()));
+        assertFalse(output.stream().anyMatch(packet -> packet.id() == 0x1006a));
+        send(0x1804a, 1);
+        assertEquals(0x1006a, latest().id());
+        assertEquals(0, latest().data().length);
+    }
+
+    private CarCrypto.ContentCipher enableEncryptionWithVideo() throws Exception {
+        send(0x18001, 4, 1);
+        send(0x1804a, 1);
+        Proto feature = new Proto().number(1, 1)
+                .message(2, new Proto().string(1, "CONTENT_ENCRYPTION").number(2, 1).bytes());
+        session.receive(new Packet(0x18052, 0, feature.bytes()));
+        send(0x18007, 1280, 720, 30);
+        send(0x18009);
         assertFalse(session.active());
-        assertEquals(count, output.size());
+        assertNull(packet(0x10008));
+
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+        generator.initialize(2048);
+        KeyPair pair = generator.generateKeyPair();
+        String publicKey = Base64.getEncoder().encodeToString(pair.getPublic().getEncoded());
+        session.receive(new Packet(0x1806b, 0, new Proto().string(1, publicKey).bytes()));
+        Packet seedPacket = latest();
+        assertEquals(0x1006c, seedPacket.id());
+        String encryptedSeed = Proto.string(seedPacket.data(), 1);
+        Cipher rsa = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        rsa.init(Cipher.DECRYPT_MODE, pair.getPrivate());
+        byte[] seed = rsa.doFinal(Base64.getDecoder().decode(encryptedSeed));
+        CarCrypto.ContentCipher content = new CarCrypto.ContentCipher(seed);
+        session.receive(new Packet(0x1806d, 0, Wire.EMPTY));
+        assertTrue(session.active());
+        return content;
+    }
+
+    @Test public void rsaAesHandshakeEncryptsMediaAndKeepsPcmRaw() throws Exception {
+        CarCrypto.ContentCipher content = enableEncryptionWithVideo();
+        int ready = -1;
+        for (int index = 0; index < output.size(); index++) {
+            if (output.get(index).id() == 0x1006e) ready = index;
+        }
+        assertTrue(ready >= 0);
+        assertEquals(0x10008, output.get(ready + 1).id());
+        assertArrayEquals(new byte[]{8, (byte) 128, 10, 16, (byte) 208, 5, 24, 30},
+                content.decrypt(output.get(ready + 1).data()));
+
+        session.video(new byte[]{1, 2, 3}, 9);
+        assertArrayEquals(new byte[]{1, 2, 3}, content.decrypt(latest().data()));
+
+        byte[] pcm = {4, 5, 6, 7, 8};
+        session.audio(pcm, 10);
+        Packet mediaInit = packet(0x30001);
+        assertNotNull(mediaInit);
+        assertArrayEquals(new int[]{-1, 48000, 2, 16, -1, -1},
+                Proto.fields(content.decrypt(mediaInit.data())));
+        assertEquals(0x30006, latest().id());
+        assertArrayEquals(pcm, latest().data());
+    }
+
+    @Test public void invalidEncryptedInboundClearsSession() throws Exception {
+        enableEncryptionWithVideo();
+        IOException failure = assertThrows(IOException.class,
+                () -> session.receive(new Packet(0x18048, 0, new byte[]{1, 2, 3})));
+        assertTrue(failure.getMessage().contains("解密失败"));
+        assertFalse(session.active());
+        assertTrue(session.version().isEmpty());
+        session.video(new byte[]{1}, 1);
+        assertEquals(0x10008, packet(0x10008).id());
     }
 
     @Test public void controlsOnlyAffectActiveSession() throws Exception {
@@ -160,10 +287,53 @@ public class CarLifeTest implements CarSession.Host {
     @Test public void phonePortraitBlackBarsAreNotInteractive() {
         assertNull(Geometry.mirror(30, 360, 1280, 720, 1080, 2400));
         assertArrayEquals(new float[]{540,1200}, Geometry.mirror(640,360,1280,720,1080,2400), .01f);
+        assertNull(Geometry.mirror(0, 0, 1280, 720, 0, 0));
+        assertNull(Geometry.mirror(10, 10, 0, 0, 1080, 2400));
+        assertNull(Geometry.mirror(Float.NaN, 10, 1280, 720, 1080, 2400));
+        assertFalse(Geometry.fit(0, 2400, 1280, 720).map(1, 1, new float[2]));
         assertEquals(1919, Geometry.scaled(10000, 1920, true), 0);
         assertEquals(959.5, Geometry.scaled(5000, 1920, true), .01);
         assertEquals(816, Geometry.split(1280,720,60));
         assertEquals(700, Geometry.split(1280,720,50));
+    }
+
+    @Test public void fitPreservesAspectRatioAndCentersLetterbox() {
+        Geometry.Fit wide = Geometry.fit(1080, 2400, 1280, 720);
+        assertEquals(0.3f, wide.scale, .0001f);
+        assertEquals(478f, wide.offsetX, .01f);
+        assertEquals(0f, wide.offsetY, .01f);
+        float[] point = new float[2];
+        assertTrue(wide.map(478, 0, point));
+        assertEquals(0f, point[0], .01f);
+        assertEquals(0f, point[1], .01f);
+        assertTrue(wide.map(801.99f, 719.99f, point));
+        assertEquals(1079.97f, point[0], .05f);
+        assertEquals(2399.97f, point[1], .05f);
+        assertFalse(wide.map(477.9f, 0, point));
+        assertFalse(wide.map(802.1f, 0, point));
+
+        Geometry.Fit landscape = Geometry.fit(1920, 720, 800, 480);
+        assertEquals(0.4167f, landscape.scale, .0002f);
+        assertEquals(0f, landscape.offsetX, .01f);
+        assertEquals(90f, landscape.offsetY, .01f);
+        assertFalse(landscape.map(0, 89.9f, point));
+        assertTrue(landscape.map(0, 90, point));
+        assertEquals(0f, point[1], .01f);
+    }
+
+    @Test public void wireRejectsUnencodablePacketsBeforeQueueing() {
+        assertTrue(new Packet(0x10001, 0, Wire.EMPTY).fits(false));
+        assertTrue(new Packet(0x20001, 0, new byte[1024]).fits(true));
+        assertFalse(new Packet(0x10001, 0, new byte[65536]).fits(false));
+        assertFalse(new Packet(0x20001, 0, new byte[Wire.MAX_PACKET]).fits(true));
+        assertFalse(new Packet(0x00001, 0, Wire.EMPTY).fits(false));
+        assertFalse(new Packet(0x80001, 0, Wire.EMPTY).fits(false));
+        assertFalse(new Packet(0x10001, 0, null).fits(false));
+        assertThrows(IllegalArgumentException.class,
+                () -> new Packet(0x10001, 0, new byte[65536]).encode(false));
+        assertEquals(16, new Packet(0x10001, 0, Wire.EMPTY).encodedSize(true));
+        assertEquals(20, new Packet(0x20001, 0, Wire.EMPTY).encodedSize(true));
+        assertEquals(12, new Packet(0x20001, 0, Wire.EMPTY).encodedSize(false));
     }
 
     @Test public void pauseClosesMediaBeforeNextStream() throws Exception {

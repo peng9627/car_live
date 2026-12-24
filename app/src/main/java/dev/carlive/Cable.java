@@ -13,6 +13,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
@@ -29,22 +30,37 @@ final class Cable implements Closeable {
     private final Listener listener;
     private final ArrayBlockingQueue<Pending> out = new ArrayBlockingQueue<>(32);
     private volatile boolean closed;
-    private volatile boolean videoLost;
+    private final AtomicBoolean videoLost = new AtomicBoolean();
     private OutputStream accessory;
+    private FileInputStream accessoryInput;
     private final Thread writer = new Thread(this::drain, "CarLife-write");
+    private final AtomicInteger sendFailures = new AtomicInteger();
+    private final AtomicInteger droppedVideo = new AtomicInteger();
     private record Pending(int generation, Wire.Packet packet) {}
 
     Cable(Listener listener) { this.listener = listener; }
 
     void start(FileDescriptor usb) throws IOException {
         if (usb != null) {
-            accessory = new FileOutputStream(usb);
-            DataInputStream input = new DataInputStream(new BufferedInputStream(new FileInputStream(usb), 65536));
-            new Thread(() -> read(input, 0, null), "CarLife-AOA").start();
+            FileOutputStream output = null;
+            FileInputStream inputStream = null;
+            try {
+                output = new FileOutputStream(usb);
+                inputStream = new FileInputStream(usb);
+                DataInputStream input = new DataInputStream(new BufferedInputStream(inputStream, 65536));
+                accessory = output;
+                accessoryInput = inputStream;
+                new Thread(() -> read(input, 0, null), "CarLife-AOA").start();
+            } catch (RuntimeException failed) {
+                quietlyClose(output);
+                quietlyClose(inputStream);
+                throw failed;
+            }
         } else {
             try {
                 for (int channel = 1; channel <= 6; channel++) {
-                    ServerSocket server = servers[channel] = new ServerSocket();
+                    ServerSocket server = new ServerSocket();
+                    servers[channel] = server;
                     server.setReuseAddress(true);
                     server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), Wire.PORTS[channel]), 1);
                 }
@@ -57,7 +73,12 @@ final class Cable implements Closeable {
                 new Thread(() -> accept(channel), "CarLife-" + channel).start();
             }
         }
-        writer.start();
+        try {
+            writer.start();
+        } catch (RuntimeException failed) {
+            close();
+            throw failed;
+        }
     }
 
     boolean current(int epoch) { return !closed && generation.get() == epoch; }
@@ -69,28 +90,47 @@ final class Cable implements Closeable {
     }
 
     synchronized void suspend() {
-        if (clients.get(Wire.CMD) != null) reset(generation.get(), "USB 已断开");
+        if (clients.get(Wire.CMD) != null || accessory != null) reset(generation.get(), "USB 已断开");
         else disconnectClients();
     }
 
     private void accept(int channel) {
         while (!closed) {
+            Socket socket = null;
             try {
-                Socket socket = servers[channel].accept();
-                if (closed || !clients.compareAndSet(channel, null, socket)) {
+                socket = servers[channel].accept();
+                if (closed) {
                     socket.close();
                     continue;
                 }
                 socket.setTcpNoDelay(true);
-                listener.opened(channel);
-                try (socket; DataInputStream input = new DataInputStream(
-                        new BufferedInputStream(socket.getInputStream()))) {
-                    read(input, channel, socket);
+                Socket previous = clients.getAndSet(channel, socket);
+                if (previous != null && previous != socket) quietlyClose(previous);
+                try {
+                    listener.opened(channel);
+                    try {
+                        try (Socket connection = socket; DataInputStream input = new DataInputStream(
+                                new BufferedInputStream(connection.getInputStream()))) {
+                            read(input, channel, connection);
+                        }
+                    } finally {
+                        clients.compareAndSet(channel, socket, null);
+                    }
                 } finally {
                     clients.compareAndSet(channel, socket, null);
+                    quietlyClose(socket);
                 }
             } catch (IOException error) {
-                if (!closed && servers[channel].isClosed()) break;
+                quietlyClose(socket);
+                if (closed || servers[channel].isClosed()) break;
+                try { Thread.sleep(50); } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); break; }
+            } catch (RuntimeException error) {
+                quietlyClose(socket);
+                if (closed || servers[channel].isClosed()) break;
+                try { Thread.sleep(50); } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
             }
         }
     }
@@ -104,7 +144,7 @@ final class Cable implements Closeable {
                     listener.receive(packet, epoch);
                 }
             }
-        } catch (IOException error) {
+        } catch (IOException | RuntimeException error) {
             if (channel <= Wire.CMD && (owner == null || clients.get(channel) == owner)) {
                 reset(epoch, "连接断开");
             }
@@ -124,21 +164,40 @@ final class Cable implements Closeable {
     }
 
     boolean send(Wire.Packet packet) {
-        if (closed || (accessory == null && clients.get(packet.channel()) == null)) return false;
-        if (packet.channel() == Wire.VIDEO && (out.remainingCapacity() < 6
-                || packet.data().length > Wire.MAX_PACKET - 12)) {
-            videoLost = true;
+        if (packet == null || closed || (accessory == null && clients.get(packet.channel()) == null)) return false;
+        if (!packet.fits(accessory != null)) {
+            if (packet.channel() == Wire.VIDEO) {
+                droppedVideo.incrementAndGet();
+                videoLost.set(true);
+            } else {
+                sendFailures.incrementAndGet();
+            }
+            return false;
+        }
+        if (packet.channel() == Wire.VIDEO && (out.remainingCapacity() < 6 || !packet.fits(accessory != null))) {
+            droppedVideo.incrementAndGet();
+            videoLost.set(true);
             return false;
         }
         if (out.offer(new Pending(generation.get(), packet))) return true;
+        sendFailures.incrementAndGet();
         if (packet.channel() == Wire.CMD) reset(generation.get(), "车机接收超时");
         return false;
     }
 
     boolean needSync() {
-        if (!videoLost || out.size() > 4) return false;
-        videoLost = false;
-        return true;
+        return videoLost.get() && out.size() <= 4 && videoLost.compareAndSet(true, false);
+    }
+
+    int droppedVideo() { return droppedVideo.get(); }
+
+    int sendFailures() { return sendFailures.get(); }
+
+    int queued() { return out.size(); }
+
+    private void fail(int epoch, String reason) {
+        sendFailures.incrementAndGet();
+        reset(epoch, reason);
     }
 
     private void drain() {
@@ -157,8 +216,8 @@ final class Cable implements Closeable {
                     } else if (client != null) {
                         client.getOutputStream().write(packet.encode(false));
                     }
-                } catch (IOException error) {
-                    if (accessory != null || packet.channel() == Wire.CMD) reset(next.generation(), "车机写入失败");
+                } catch (IOException | RuntimeException error) {
+                    if (accessory != null || packet.channel() == Wire.CMD) fail(next.generation(), "车机写入失败");
                     else quietlyClose(client);
                 }
             } catch (InterruptedException interrupted) {
@@ -177,5 +236,9 @@ final class Cable implements Closeable {
         writer.interrupt();
         for (ServerSocket server : servers) quietlyClose(server);
         disconnectClients();
+        quietlyClose(accessory);
+        accessory = null;
+        quietlyClose(accessoryInput);
+        accessoryInput = null;
     }
 }

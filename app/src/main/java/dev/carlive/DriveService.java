@@ -60,7 +60,9 @@ public final class DriveService extends Service implements CarSession.Host, Vide
     private UsbAudio audio;
     private boolean stopping;
     private int touches;
-    private String state = "准备中", transport = "USB", audioState = "系统音频";
+    private volatile String state = "准备中", transport = "USB", audioState = "系统音频";
+    private volatile int capturedWidth, capturedHeight;
+    private int virtualWidth = 1280, virtualHeight = 720, virtualDensity;
     Catalog catalog;
     PanelConnection panels;
     Dashboard board;
@@ -74,16 +76,22 @@ public final class DriveService extends Service implements CarSession.Host, Vide
             finish("投屏已停止");
             return START_NOT_STICKY;
         }
-        if (current != null || stopping) return START_NOT_STICKY;
+        if (stopping) return START_NOT_STICKY;
+        if (current != null) {
+            lastResult = "投屏已在运行";
+            return START_NOT_STICKY;
+        }
         Intent consent = intent.getParcelableExtra(CAPTURE);
         mirror = intent.getBooleanExtra(Catalog.MIRROR, false);
         allowInput = mirror && intent.getBooleanExtra(ALLOW_INPUT, false);
         boolean pcm = intent.getBooleanExtra(Catalog.PCM, false);
         lastResult = "";
+        capturedWidth = 0;
+        capturedHeight = 0;
         try {
             foreground(consent != null);
             current = this;
-            catalog = new Catalog(this);
+            catalog = Catalog.shared(this);
             if (consent != null) {
                 projection = getSystemService(MediaProjectionManager.class)
                         .getMediaProjection(Activity.RESULT_OK, consent);
@@ -154,13 +162,28 @@ public final class DriveService extends Service implements CarSession.Host, Vide
             projection.unregisterCallback(projectionCallback);
             projection.stop();
             projection = null;
+            capturedWidth = 0;
+            capturedHeight = 0;
             foreground(false);
         }
     }
 
     private final MediaProjection.Callback projectionCallback = new MediaProjection.Callback() {
+        @Override public void onCapturedContentResize(int width, int height) {
+            if (stopping) return;
+            if (width <= 0 || height <= 0) {
+                capturedWidth = 0;
+                capturedHeight = 0;
+                return;
+            }
+            capturedWidth = width;
+            capturedHeight = height;
+        }
+
         @Override public void onStop() {
             if (stopping) return;
+            capturedWidth = 0;
+            capturedHeight = 0;
             if (mirror) finish("系统已停止屏幕共享");
             else {
                 stopAudio();
@@ -212,7 +235,17 @@ public final class DriveService extends Service implements CarSession.Host, Vide
         state = "等待车机连接";
         LinkEvents callbacks = new LinkEvents();
         cable = callbacks.attached = new Cable(callbacks);
-        cable.start(descriptor == null ? null : descriptor.getFileDescriptor());
+        try {
+            cable.start(descriptor == null ? null : descriptor.getFileDescriptor());
+        } catch (IOException | RuntimeException failed) {
+            try { cable.close(); } catch (RuntimeException ignored) { }
+            cable = null;
+            if (descriptor != null) {
+                try { descriptor.close(); } catch (IOException ignored) { }
+                descriptor = null;
+            }
+            throw failed;
+        }
     }
 
     private final class LinkEvents implements Cable.Listener {
@@ -277,48 +310,98 @@ public final class DriveService extends Service implements CarSession.Host, Vide
     };
 
     @Override public boolean configure(int width, int height, int fps) {
+        if (width <= 0 || height <= 0 || fps <= 0) return false;
         VideoPipe previous = pipe;
         if (previous != null && previous.width == width && previous.height == height && previous.fps == fps) return true;
         VideoPipe next = null;
+        VirtualDisplay oldDisplay = display;
+        VirtualDisplay created = null;
+        Presentation nextPresentation = null;
+        Dashboard nextBoard = null;
+        boolean resized = false;
+        boolean rebound = false;
+        int oldWidth = virtualWidth, oldHeight = virtualHeight, oldDensity = virtualDensity;
         try {
             next = new VideoPipe(width, height, fps, this);
             int density = mirror ? getResources().getDisplayMetrics().densityDpi : Math.max(120, height / 4);
-            if (display != null) {
-                display.resize(width, height, density);
-                display.setSurface(next.surface);
-            } else if (mirror) {
-                display = projection.createVirtualDisplay("行屏 · 直投", width, height, density,
-                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, next.surface, null, main);
+            if (oldDisplay == null) {
+                if (mirror) {
+                    if (projection == null) throw new IllegalStateException("缺少系统共享授权");
+                    created = projection.createVirtualDisplay("行屏 · 直投", width, height, density,
+                            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, next.surface, null, main);
+                } else {
+                    created = getSystemService(DisplayManager.class).createVirtualDisplay("行屏 · 桌面",
+                            width, height, density, next.surface, DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                                    | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION);
+                }
+                if (created == null) throw new IllegalStateException("虚拟屏不可用");
+                if (!mirror) {
+                    nextPresentation = new Presentation(this, created.getDisplay(),
+                            android.R.style.Theme_Material_NoActionBar_Fullscreen);
+                    nextBoard = new Dashboard(nextPresentation.getContext(), catalog, panels, this::mediaKey);
+                    nextPresentation.setContentView(nextBoard);
+                    nextPresentation.show();
+                }
             } else {
-                display = getSystemService(DisplayManager.class).createVirtualDisplay("行屏 · 桌面", width, height, density,
-                        next.surface, DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
-                                | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION);
-                if (display == null) throw new IllegalStateException("虚拟屏不可用");
-                presentation = new Presentation(this, display.getDisplay(), android.R.style.Theme_Material_NoActionBar_Fullscreen);
-                board = new Dashboard(presentation.getContext(), catalog, panels, this::mediaKey);
-                presentation.setContentView(board);
-                presentation.show();
+                oldDisplay.resize(width, height, density);
+                resized = true;
+                oldDisplay.setSurface(next.surface);
+                rebound = true;
             }
-            if (display == null) throw new IllegalStateException("无法创建显示");
-            pipe = next;
             if (!mirror) next.preview(preview);
-            if (previous != null) previous.close();
+            display = oldDisplay != null ? oldDisplay : created;
+            presentation = nextPresentation != null ? nextPresentation : presentation;
+            board = nextBoard != null ? nextBoard : board;
+            virtualWidth = width;
+            virtualHeight = height;
+            virtualDensity = density;
+            pipe = next;
+            if (previous != null) {
+                try { previous.close(); } catch (RuntimeException ignored) { }
+            }
             controls.reset();
             return true;
         } catch (IOException | RuntimeException unavailable) {
+            boolean restored = false;
+            if (oldDisplay != null && resized && oldWidth > 0 && oldHeight > 0) {
+                try {
+                    oldDisplay.resize(oldWidth, oldHeight, oldDensity > 0 ? oldDensity
+                            : Math.max(120, oldHeight / 4));
+                    restored = true;
+                } catch (RuntimeException rollbackFailed) {
+                    android.util.Log.w("CarLive", "显示回滚失败", rollbackFailed);
+                }
+            }
+            if (oldDisplay != null && previous != null && (restored || rebound)) {
+                try {
+                    oldDisplay.setSurface(previous.surface);
+                } catch (RuntimeException rollbackFailed) {
+                    android.util.Log.w("CarLive", "显示输出回滚失败", rollbackFailed);
+                }
+            }
+            if (nextPresentation != null) {
+                try { nextPresentation.dismiss(); } catch (RuntimeException ignored) { }
+            }
+            if (created != null) {
+                try { created.release(); } catch (RuntimeException ignored) { }
+            }
             if (next != null) next.close();
             android.util.Log.w("CarLive", "无法建立视频输出 " + width + "×" + height, unavailable);
             return false;
         }
     }
 
-    int width() { return pipe == null ? 1280 : pipe.width; }
-    int height() { return pipe == null ? 720 : pipe.height; }
+    int width() { return pipe == null ? virtualWidth : pipe.width; }
+    int height() { return pipe == null ? virtualHeight : pipe.height; }
     String state() { return state; }
     String details() {
         String channels = descriptor != null ? "配件通道" : cable == null ? "" : cable.channels();
-        return transport + "  ·  " + width() + " × " + height() + "  ·  " + audioState
-                + "\n" + channels + session.version() + "  ·  已排队 " + sent.get() + " 帧  ·  触控 " + touches;
+        Cable link = cable;
+        String metrics = link == null ? "" : "  ·  队列 " + link.queued() + "  ·  丢帧 " + link.droppedVideo()
+                + "  ·  发送错误 " + link.sendFailures();
+        String capture = mirror && capturedWidth > 0 ? "  ·  手机采集 " + capturedWidth + "×" + capturedHeight : "";
+        return transport + "  ·  " + width() + " × " + height() + "  ·  " + audioState + capture
+                + "\n" + channels + session.version() + "  ·  已排队 " + sent.get() + " 帧  ·  触控 " + touches + metrics;
     }
 
     void preview(Surface target) {
@@ -363,7 +446,11 @@ public final class DriveService extends Service implements CarSession.Host, Vide
             board.dispatchTouchEvent(event);
         } else if (allowInput && session.active() && MirrorGestures.connected != null) {
             Point phone = new Point();
-            getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY).getRealSize(phone);
+            if (capturedWidth > 0 && capturedHeight > 0) {
+                phone.set(capturedWidth, capturedHeight);
+            } else {
+                getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY).getRealSize(phone);
+            }
             MirrorGestures.connected.gesture(event, Geometry.mirror(event.getX(), event.getY(),
                     width(), height(), phone.x, phone.y));
         }
@@ -412,11 +499,15 @@ public final class DriveService extends Service implements CarSession.Host, Vide
         if (stopping) return;
         lastResult = result == null ? "连接已结束" : result;
         stopping = true;
+        capturedWidth = 0;
+        capturedHeight = 0;
         stopSelf();
     }
 
     @Override public void onDestroy() {
         stopping = true;
+        capturedWidth = 0;
+        capturedHeight = 0;
         current = null;
         main.removeCallbacksAndMessages(null);
         try { unregisterReceiver(detached); } catch (IllegalArgumentException ignored) { }

@@ -29,6 +29,8 @@ final class VideoPipe implements AutoCloseable {
     private MediaCodec decoder;
     private Surface preview;
     private boolean waitForSync = true;
+    private long lastSyncRequest;
+    private volatile boolean released;
 
     VideoPipe(int width, int height, int fps, Sink sink) throws IOException {
         this.width = width;
@@ -107,8 +109,11 @@ final class VideoPipe implements AutoCloseable {
     };
 
     void sync() {
-        handler.post(() -> {
+        post(() -> {
             if (closed) return;
+            long now = android.os.SystemClock.elapsedRealtime();
+            if (now - lastSyncRequest < 250) return;
+            lastSyncRequest = now;
             Bundle request = new Bundle();
             request.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
             try { encoder.setParameters(request); } catch (IllegalStateException ignored) { }
@@ -116,7 +121,7 @@ final class VideoPipe implements AutoCloseable {
     }
 
     void preview(Surface target) {
-        handler.post(() -> {
+        post(() -> {
             if (closed || preview == target) return;
             preview = target;
             restartPreview();
@@ -150,7 +155,6 @@ final class VideoPipe implements AutoCloseable {
             int input = decoder.dequeueInputBuffer(0);
             if (input < 0) {
                 waitForSync = true;
-                sync();
                 return;
             }
             ByteBuffer buffer = decoder.getInputBuffer(input);
@@ -168,17 +172,36 @@ final class VideoPipe implements AutoCloseable {
     }
 
     private void stopDecoder() {
-        if (decoder != null) decoder.release();
+        if (decoder != null) {
+            try { decoder.release(); } catch (RuntimeException ignored) { }
+        }
         decoder = null;
     }
 
-    @Override public void close() {
+    private void post(Runnable work) {
+        if (released || closed) return;
+        try {
+            handler.post(work);
+        } catch (RuntimeException stopped) {
+            releaseOnce();
+        }
+    }
+
+    private synchronized void releaseOnce() {
+        if (released) return;
+        released = true;
         closed = true;
-        handler.post(() -> {
-            stopDecoder();
-            encoder.release();
-            surface.release();
-            worker.quitSafely();
-        });
+        stopDecoder();
+        try { encoder.release(); } catch (RuntimeException ignored) { }
+        try { surface.release(); } catch (RuntimeException ignored) { }
+        worker.quitSafely();
+    }
+
+    @Override public void close() {
+        if (closed) return;
+        closed = true;
+        boolean posted = false;
+        try { posted = handler.post(this::releaseOnce); } catch (RuntimeException stopped) { }
+        if (!posted) releaseOnce();
     }
 }

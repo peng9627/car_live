@@ -77,7 +77,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
-        catalog = new Catalog(this);
+        catalog = Catalog.shared(this);
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setBackgroundColor(BASE);
@@ -354,8 +354,10 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             clip.getDescription().setExtras(extras);
         }
         getSystemService(ClipboardManager.class).setPrimaryClip(clip);
-        if (board.paste()) input.setText("");
-        else toast("已复制，请先打开目标应用并点选输入框");
+        board.paste(success -> main.post(() -> {
+            if (Boolean.TRUE.equals(success)) input.setText("");
+            else toast("已复制，请先打开目标应用并点选输入框");
+        }));
     }
 
     private void choose(int slot) {
@@ -383,19 +385,22 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         if (attached == null || attached.panels == null || !attached.panels.ready()) {
             toast("请先开启独立桌面并授权双屏"); return;
         }
-        List<String> names = new ArrayList<>(), tasks = new ArrayList<>();
-        for (String task : attached.panels.recent()) {
-            for (Catalog.Entry entry : catalog.items) {
-                if (!task.endsWith(":" + entry.pkg())) continue;
-                names.add(entry.label());
-                tasks.add(task);
-                break;
+        attached.panels.recent(result -> main.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            List<String> names = new ArrayList<>(), tasks = new ArrayList<>();
+            for (String task : result) {
+                for (Catalog.Entry entry : catalog.items) {
+                    if (!task.endsWith(":" + entry.pkg())) continue;
+                    names.add(entry.label());
+                    tasks.add(task);
+                    break;
+                }
             }
-        }
-        if (tasks.isEmpty()) { toast("没有可迁移的普通任务，或系统不支持"); return; }
-        new AlertDialog.Builder(this).setTitle("移到当前分屏")
-                .setItems(names.toArray(new String[0]), (dialog, index) -> control(board -> board.move(tasks.get(index))))
-                .setNegativeButton("取消", null).show();
+            if (tasks.isEmpty()) { toast("没有可迁移的普通任务，或系统不支持"); return; }
+            new AlertDialog.Builder(this).setTitle("移到当前分屏")
+                    .setItems(names.toArray(new String[0]), (dialog, index) -> control(board -> board.move(tasks.get(index))))
+                    .setNegativeButton("取消", null).show();
+        }));
     }
 
     private final Shizuku.OnRequestPermissionResultListener granted = (request, result) -> {
@@ -409,7 +414,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             Intent manager = getPackageManager().getLaunchIntentForPackage("moe.shizuku.privileged.api");
             if (manager != null) startActivity(manager);
             else new AlertDialog.Builder(this).setTitle("需要 Shizuku 13 或更新版本")
-                    .setMessage("独立运行第三方应用需要 Shizuku 的调试权限。请安装后通过开发者选项中的无线调试或电脑启动它。重启手机后通常要重新启动。")
+                    .setMessage("独立运行第三方应用需要 Shizuku 的调试权限。普通应用无法自动启动 Shizuku。非 Root 手机首次启动通常需要 ADB 调试权限，车上没有 Wi-Fi 时可上车前用电脑 USB ADB 启动，启动后行车期间通常不需要 Wi-Fi。手机重启后通常需要再次启动。独立桌面和手机直投本身不依赖 Shizuku。")
                     .setPositiveButton("知道了", null).show();
         } else if (!PanelConnection.authorized()) {
             try { Shizuku.requestPermission(PRIVILEGE); }
@@ -492,8 +497,10 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private void sizeFrame() {
         int width = frame.getWidth();
         if (width == 0) return;
-        int height = attached != null && !attached.mirror ? Math.round((float) width * attached.height() / attached.width())
-                : Math.round(width * 9f / 16);
+        int height = Math.round(width * 9f / 16);
+        if (attached != null && !attached.mirror && attached.width() > 0) {
+            height = Math.max(1, Math.round((float) width * attached.height() / attached.width()));
+        }
         if (width == lastWidth && height == lastHeight) return;
         lastWidth = width;
         lastHeight = height;
@@ -525,7 +532,9 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         if (straight) {
             if (running) heroHint.setText(service.allowInput && MirrorGestures.connected != null
                     ? "已允许本次反控 · 留意手机通知隐私" : "仅共享画面 · 留意手机通知隐私");
-            else heroHint.setText("共享整个手机屏幕。启用触控辅助后，可选择是否允许本次反控。");
+            else heroHint.setText(Build.VERSION.SDK_INT >= 34
+                    ? "共享整个手机屏幕。缩放和黑边由系统或厂商决定；Android 14 及以上可按系统回报的实际采集尺寸映射反控。启用触控辅助后可选择反控。"
+                    : "共享整个手机屏幕。缩放和黑边由系统或厂商决定；当前版本按主屏尺寸估算反控坐标。启用触控辅助后可选择反控。");
         } else {
             heroHint.setText(!live ? "桌面预览 · 手机可独立使用其他应用" :
                     collapsed ? "展开实时预览" : "收起预览   ·   轻触画面可遥控桌面");
@@ -539,7 +548,8 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         scenes.setVisibility(straight ? View.GONE : View.VISIBLE);
         boolean authorized = PanelConnection.authorized();
         boolean ready = running && service.panels != null && service.panels.ready();
-        accessInfo.setText(ready ? "独立副屏已连接 · 点选左右应用后并排打开" :
+        if (ready) service.panels.refreshDiagnostics();
+        accessInfo.setText(ready ? "独立副屏已连接 · " + service.panels.diagnostics() :
                 authorized ? "已获 Shizuku 授权 · 开启投屏后连接副屏" : "第三方应用分屏和任务迁移需要 Shizuku 授权");
         permission.setVisibility(authorized ? View.GONE : View.VISIBLE);
         permission.setText(Shizuku.pingBinder() ? "授权 Shizuku" : "设置 Shizuku");
