@@ -120,9 +120,12 @@ public final class PaneService extends IPanes.Stub {
             int base = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
                     | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY;
             // AOSP 的独立焦点、显示组与触摸标记在厂商系统上可能被拒绝，依次减少可选标记。
-            int touch = 1 << 6, rotates = 1 << 7, trusted = 1 << 10, group = 1 << 11, focus = 1 << 14;
-            int[] options = {touch | rotates | trusted | group | focus, touch | rotates | trusted | group,
-                    touch | rotates | trusted, touch | rotates, touch, 0};
+            int keyguard = 1 << 5, touch = 1 << 6, rotates = 1 << 7, trusted = 1 << 10,
+                    group = 1 << 11, alwaysUnlocked = 1 << 12, focus = 1 << 14;
+            int[] options = {keyguard | touch | rotates | trusted | group | alwaysUnlocked | focus,
+                    keyguard | touch | rotates | trusted | group | alwaysUnlocked,
+                    keyguard | touch | rotates | trusted | group, keyguard | touch | rotates | trusted,
+                    keyguard | touch | rotates, keyguard | touch, touch, 0};
             for (int extra : options) {
                 try {
                     VirtualDisplay created = manager.createVirtualDisplay("CarLive-" + slot,

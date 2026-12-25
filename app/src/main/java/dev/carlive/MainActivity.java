@@ -302,7 +302,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             flip(Catalog.PCM);
         });
         place(page, audio, 12, 48);
-        place(page, text("系统输出可配合车载蓝牙。USB 模式需系统授权，部分导航或音乐应用不允许采集。", LABEL, MUTED, false), 9, 0);
+        place(page, text("系统输出可配合车载蓝牙。USB PCM 模式会暂时静音手机媒体输出并在停止投屏后恢复原音量；部分应用仍可能禁止采集。", LABEL, MUTED, false), 9, 0);
         LinearLayout options = row(page, 12);
         density = action("", () -> {
             int dpi = catalog.dpi();

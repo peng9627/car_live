@@ -25,7 +25,10 @@ final class UsbAudio implements AutoCloseable {
         AudioPlaybackCaptureConfiguration capture = new AudioPlaybackCaptureConfiguration.Builder(projection)
                 .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                 .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                .addMatchingUsage(AudioAttributes.USAGE_GAME).build();
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .addMatchingUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                .addMatchingUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                .addMatchingUsage(AudioAttributes.USAGE_ASSISTANT).build();
         AudioFormat format = new AudioFormat.Builder().setSampleRate(48000)
                 .setChannelMask(AudioFormat.CHANNEL_IN_STEREO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build();
         recorder = new AudioRecord.Builder().setAudioFormat(format).setAudioPlaybackCaptureConfig(capture)

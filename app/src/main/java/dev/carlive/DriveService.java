@@ -1,5 +1,6 @@
 package dev.carlive;
 
+import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.KeyguardManager;
 import android.app.Notification;
@@ -32,6 +33,8 @@ import android.view.Display;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
+import android.view.Window;
+import android.view.WindowManager;
 import android.widget.Toast;
 
 import java.io.IOException;
@@ -47,6 +50,8 @@ public final class DriveService extends Service implements CarSession.Host, Vide
     private final CarSession session = new CarSession(this, Build.VERSION.SDK_INT);
     private final Controls controls = new Controls(this, main);
     private final AtomicLong sent = new AtomicLong();
+    private static final int VIRTUAL_DISPLAY_FLAG_CAN_SHOW_WITH_INSECURE_KEYGUARD = 1 << 5;
+    private static final int VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED = 1 << 12;
     private volatile long lastFrameAt;
     private long disconnectedAt;
     private volatile VideoPipe pipe;
@@ -58,6 +63,9 @@ public final class DriveService extends Service implements CarSession.Host, Vide
     private ParcelFileDescriptor descriptor;
     private PowerManager.WakeLock wake;
     private UsbAudio audio;
+    private int savedMusicVolume = -1;
+    private boolean savedMusicMuted;
+    private boolean musicMutedByService;
     private boolean stopping;
     private int touches;
     private volatile String state = "准备中", transport = "USB", audioState = "系统音频";
@@ -105,9 +113,7 @@ public final class DriveService extends Service implements CarSession.Host, Vide
             }
             if (!configure(1280, 720, 30)) throw new IOException("无法建立初始显示，请检查视频编码能力");
             if (pcm && projection != null) startAudio();
-            wake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CarLive:Display");
-            wake.setReferenceCounted(false);
-            wake.acquire(30 * 60 * 1000L);
+            acquireWakeLock();
             IntentFilter filter = new IntentFilter(UsbManager.ACTION_USB_ACCESSORY_DETACHED);
             filter.addAction(USB_STATE);
             if (Build.VERSION.SDK_INT >= 33) registerReceiver(detached, filter, RECEIVER_NOT_EXPORTED);
@@ -149,7 +155,8 @@ public final class DriveService extends Service implements CarSession.Host, Vide
             }, () -> main.post(() -> {
                 if (!stopping && audio != null) audioUnavailable();
             }));
-            audioState = "USB PCM";
+            muteLocalPlayback();
+            audioState = musicMutedByService ? "USB PCM · 手机媒体静音" : "USB PCM · 本机媒体未静音";
         } catch (RuntimeException rejected) {
             audioUnavailable();
         }
@@ -303,12 +310,13 @@ public final class DriveService extends Service implements CarSession.Host, Vide
                 finish("等待连接超时，已停止投屏");
                 return;
             }
-            if (wake != null && !wake.isHeld() && session.active()) wake.acquire(30 * 60 * 1000L);
+            if (wake != null && !wake.isHeld()) acquireWakeLock();
             if (panels != null && !panels.ready()) panels.connect();
             main.postDelayed(this, 1000);
         }
     };
 
+    @SuppressLint("WrongConstant")
     @Override public boolean configure(int width, int height, int fps) {
         if (width <= 0 || height <= 0 || fps <= 0) return false;
         VideoPipe previous = pipe;
@@ -330,14 +338,30 @@ public final class DriveService extends Service implements CarSession.Host, Vide
                     created = projection.createVirtualDisplay("行屏 · 直投", width, height, density,
                             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, next.surface, null, main);
                 } else {
-                    created = getSystemService(DisplayManager.class).createVirtualDisplay("行屏 · 桌面",
-                            width, height, density, next.surface, DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
-                                    | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION);
+                    int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                            | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
+                            | VIRTUAL_DISPLAY_FLAG_CAN_SHOW_WITH_INSECURE_KEYGUARD
+                            | VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED;
+                    try {
+                        created = getSystemService(DisplayManager.class).createVirtualDisplay("行屏 · 桌面",
+                                width, height, density, next.surface, flags);
+                    } catch (SecurityException | IllegalArgumentException rejected) {
+                        android.util.Log.w("CarLive", "虚拟屏锁屏标记被系统拒绝，回退基础标记", rejected);
+                        created = getSystemService(DisplayManager.class).createVirtualDisplay("行屏 · 桌面",
+                                width, height, density, next.surface,
+                                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                                        | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION);
+                    }
                 }
                 if (created == null) throw new IllegalStateException("虚拟屏不可用");
                 if (!mirror) {
                     nextPresentation = new Presentation(this, created.getDisplay(),
                             android.R.style.Theme_Material_NoActionBar_Fullscreen);
+                    Window window = nextPresentation.getWindow();
+                    if (window != null) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                                | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    }
                     nextBoard = new Dashboard(nextPresentation.getContext(), catalog, panels, this::mediaKey);
                     nextPresentation.setContentView(nextBoard);
                     nextPresentation.show();
@@ -493,6 +517,58 @@ public final class DriveService extends Service implements CarSession.Host, Vide
         session.stopAudio();
         if (audio != null) audio.close();
         audio = null;
+        restoreLocalPlayback();
+    }
+
+    private void acquireWakeLock() {
+        if (wake == null) {
+            wake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
+                    "CarLive:Display");
+            wake.setReferenceCounted(false);
+        }
+        if (!wake.isHeld()) wake.acquire();
+    }
+
+    private void muteLocalPlayback() {
+        if (musicMutedByService) return;
+        AudioManager manager = getSystemService(AudioManager.class);
+        if (manager == null) return;
+        savedMusicVolume = manager.getStreamVolume(AudioManager.STREAM_MUSIC);
+        savedMusicMuted = manager.isStreamMute(AudioManager.STREAM_MUSIC);
+        if (savedMusicMuted || savedMusicVolume <= 0) return;
+        try {
+            manager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0);
+            if (manager.getStreamVolume(AudioManager.STREAM_MUSIC) > 0) {
+                manager.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0);
+            }
+            musicMutedByService = manager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0;
+        } catch (RuntimeException rejected) {
+            android.util.Log.w("CarLive", "手机媒体静音失败", rejected);
+            savedMusicVolume = -1;
+        }
+    }
+
+    private void restoreLocalPlayback() {
+        if (!musicMutedByService) {
+            savedMusicVolume = -1;
+            return;
+        }
+        AudioManager manager = getSystemService(AudioManager.class);
+        try {
+            if (manager != null) {
+                if (!savedMusicMuted) {
+                    manager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
+                    if (savedMusicVolume >= 0) manager.setStreamVolume(AudioManager.STREAM_MUSIC,
+                            savedMusicVolume, 0);
+                }
+            }
+        } catch (RuntimeException rejected) {
+            android.util.Log.w("CarLive", "恢复手机媒体音量失败", rejected);
+        } finally {
+            musicMutedByService = false;
+            savedMusicVolume = -1;
+            savedMusicMuted = false;
+        }
     }
 
     void finish(String result) {
