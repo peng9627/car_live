@@ -1,6 +1,7 @@
 .gradle/
 .idea/
 build/
+__pycache__/
 local.properties
 *.iml
 *.jks
