@@ -1,0 +1,6 @@
+<resources>
+    <string name="wireless_intro_unpaired">打开系统「无线调试」并点「使用配对码配对设备」。配对弹窗出现后不要切回行屏，直接从通知栏输入 6 位配对码；配对成功后会自动启动副屏服务，之后可以断开 Wi‑Fi。</string>
+    <string name="wireless_intro_repair">重新配对：打开系统「无线调试」并点「使用配对码配对设备」，然后按下面的步骤在通知栏输入 6 位配对码。</string>
+    <string name="wireless_intro_paired">这台手机已经完成过无线调试配对。直接点下面的「已配对，直接启动」；只有手机重启、关闭无线调试或密钥变化时，才需要重新配对。</string>
+    <string name="wireless_discovery_status">自动发现：配对端口 %1$s  ·  连接端口 %2$s</string>
+</resources>

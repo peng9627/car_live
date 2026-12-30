@@ -304,6 +304,7 @@ final class CarSession {
     }
 
     private void videoInit(byte[] data) throws IOException {
+        ensureChannelAllowed();
         stopAudio();
         running = false;
         configured = false;
@@ -326,6 +327,7 @@ final class CarSession {
     }
 
     private void videoStart() throws IOException {
+        ensureChannelAllowed();
         if (!configured) throw new IOException("车机未初始化视频");
         if (encryptionRequested && !encryptionEnabled) {
             delayedVideoStart = true;
@@ -353,6 +355,10 @@ final class CarSession {
         return rate <= 0 ? 30 : Math.min(60, rate);
     }
 
+    private void ensureChannelAllowed() throws IOException {
+        if (channelChecked && !channelAdmitted) throw new IOException("车机通道未准入");
+    }
+
     private void modules() {
         Proto status = new Proto().number(1, 5);
         for (int module : new int[]{1, 2, 3, 4, 6}) {
@@ -371,8 +377,10 @@ final class CarSession {
         int[] fields = Proto.fields(data);
         if (id == 0x68008) {
             host.button(fields[1]);
-        } else if (id == 0x68001 && fields[1] >= 0 && fields[2] >= 0 && fields[3] >= 0) {
-            host.touch(fields[1], fields[2], fields[3], fields[4], fields[5]);
+        } else if (id == 0x68001 && fields[1] >= 0 && fields[2] >= 0 && fields[3] >= 0
+                && ((fields[4] >= 0 && fields[5] >= 0) || (fields[4] < 0 && fields[5] < 0))) {
+            host.touch(fields[1], fields[2], fields[3],
+                    fields[4] >= 0 ? fields[4] : -1, fields[5] >= 0 ? fields[5] : -1);
         } else if (id >= 0x68002 && id <= 0x68007 && fields[1] >= 0 && fields[2] >= 0) {
             int action = switch (id) {
                 case 0x68002 -> 0;

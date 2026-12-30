@@ -19,6 +19,8 @@ final class VideoPipe implements AutoCloseable {
 
     final int width, height, fps;
     final Surface surface;
+    private final Surface encoderInputSurface;
+    private final MirrorScaler mirrorScaler;
     private final Sink sink;
     private final HandlerThread worker = new HandlerThread("CarLive-video");
     private final Handler handler;
@@ -33,6 +35,11 @@ final class VideoPipe implements AutoCloseable {
     private volatile boolean released;
 
     VideoPipe(int width, int height, int fps, Sink sink) throws IOException {
+        this(width, height, fps, 0, 0, sink);
+    }
+
+    VideoPipe(int width, int height, int fps, int captureWidth, int captureHeight, Sink sink)
+            throws IOException {
         this.width = width;
         this.height = height;
         this.fps = fps;
@@ -41,6 +48,7 @@ final class VideoPipe implements AutoCloseable {
         handler = new Handler(worker.getLooper());
         MediaCodec codec = null;
         Surface input = null;
+        MirrorScaler scaler = null;
         try {
             codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
             encoder = codec;
@@ -54,9 +62,23 @@ final class VideoPipe implements AutoCloseable {
             config.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
             encoder.setCallback(callback, handler);
             encoder.configure(config, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            surface = input = encoder.createInputSurface();
+            input = encoder.createInputSurface();
+            if (captureWidth > 0 && captureHeight > 0) {
+                scaler = new MirrorScaler(input, width, height, captureWidth, captureHeight,
+                        reason -> {
+                            if (!closed) sink.error(this, reason);
+                        });
+                surface = scaler.surface();
+            } else {
+                surface = input;
+            }
+            mirrorScaler = scaler;
+            encoderInputSurface = input;
             encoder.start();
         } catch (IOException | RuntimeException problem) {
+            if (scaler != null) {
+                try { scaler.close(); } catch (RuntimeException ignored) { }
+            }
             if (input != null) input.release();
             if (codec != null) codec.release();
             worker.quitSafely();
@@ -89,7 +111,10 @@ final class VideoPipe implements AutoCloseable {
         }
 
         @Override public void onOutputBufferAvailable(MediaCodec codec, int index, MediaCodec.BufferInfo info) {
-            if (closed) return;
+            if (closed) {
+                codec.releaseOutputBuffer(index, false);
+                return;
+            }
             try {
                 ByteBuffer buffer = codec.getOutputBuffer(index);
                 if (buffer == null || info.size == 0) return;
@@ -126,6 +151,11 @@ final class VideoPipe implements AutoCloseable {
             preview = target;
             restartPreview();
         });
+    }
+
+    void updateCaptureSize(int width, int height) {
+        MirrorScaler scaler = mirrorScaler;
+        if (scaler != null && !released && !closed) scaler.setCaptureSize(width, height);
     }
 
     private void restartPreview() {
@@ -191,9 +221,12 @@ final class VideoPipe implements AutoCloseable {
         if (released) return;
         released = true;
         closed = true;
+        if (mirrorScaler != null) {
+            try { mirrorScaler.close(); } catch (RuntimeException ignored) { }
+        }
         stopDecoder();
         try { encoder.release(); } catch (RuntimeException ignored) { }
-        try { surface.release(); } catch (RuntimeException ignored) { }
+        try { encoderInputSurface.release(); } catch (RuntimeException ignored) { }
         worker.quitSafely();
     }
 

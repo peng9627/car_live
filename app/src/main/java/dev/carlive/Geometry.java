@@ -31,6 +31,37 @@ final class Geometry {
         }
     }
 
+    static final class Cover {
+        final int sourceWidth, sourceHeight, targetWidth, targetHeight;
+        final float scale, offsetX, offsetY;
+
+        Cover(int sourceWidth, int sourceHeight, int targetWidth, int targetHeight) {
+            this.sourceWidth = sourceWidth;
+            this.sourceHeight = sourceHeight;
+            this.targetWidth = targetWidth;
+            this.targetHeight = targetHeight;
+            if (sourceWidth <= 0 || sourceHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) {
+                scale = offsetX = offsetY = 0;
+            } else {
+                scale = Math.max((float) targetWidth / sourceWidth, (float) targetHeight / sourceHeight);
+                offsetX = (targetWidth - sourceWidth * scale) / 2f;
+                offsetY = (targetHeight - sourceHeight * scale) / 2f;
+            }
+        }
+
+        boolean map(float horizontal, float vertical, float[] point) {
+            if (point == null || point.length < 2 || scale <= 0
+                    || !Float.isFinite(horizontal) || !Float.isFinite(vertical)
+                    || horizontal < 0 || vertical < 0
+                    || horizontal >= targetWidth || vertical >= targetHeight) return false;
+            float mappedX = (horizontal - offsetX) / scale;
+            float mappedY = (vertical - offsetY) / scale;
+            point[0] = Math.max(0f, Math.min(sourceWidth - 0.001f, mappedX));
+            point[1] = Math.max(0f, Math.min(sourceHeight - 0.001f, mappedY));
+            return true;
+        }
+    }
+
     static int rail(int width, int height) {
         return Math.min(width / 6, Math.max(height / 6, width / 13));
     }
@@ -46,11 +77,31 @@ final class Geometry {
     }
 
     static float[] mirror(float horizontal, float vertical, int width, int height, int phoneWidth, int phoneHeight) {
+        return mirrorFill(horizontal, vertical, width, height, phoneWidth, phoneHeight);
+    }
+
+    static float[] mirrorFill(float horizontal, float vertical, int width, int height, int phoneWidth, int phoneHeight) {
         float[] point = new float[2];
-        return new Fit(phoneWidth, phoneHeight, width, height).map(horizontal, vertical, point) ? point : null;
+        return new Cover(phoneWidth, phoneHeight, width, height).map(horizontal, vertical, point) ? point : null;
     }
 
     static Fit fit(int sourceWidth, int sourceHeight, int width, int height) {
         return new Fit(sourceWidth, sourceHeight, width, height);
+    }
+
+    static Cover cover(int sourceWidth, int sourceHeight, int width, int height) {
+        return new Cover(sourceWidth, sourceHeight, width, height);
+    }
+
+    static int[] captureSize(int width, int height, int maxLongEdge) {
+        if (width <= 0 || height <= 0 || maxLongEdge <= 0) return new int[]{0, 0};
+        int longEdge = Math.max(width, height);
+        double scale = Math.min(1.0, (double) maxLongEdge / longEdge);
+        return new int[]{even(Math.round((float) (width * scale))),
+                even(Math.round((float) (height * scale)))};
+    }
+
+    private static int even(int value) {
+        return Math.max(2, value & ~1);
     }
 }

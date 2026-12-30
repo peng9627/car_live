@@ -51,7 +51,7 @@ public final class DriveService extends Service implements CarSession.Host, Vide
     private final Controls controls = new Controls(this, main);
     private final AtomicLong sent = new AtomicLong();
     private static final int VIRTUAL_DISPLAY_FLAG_CAN_SHOW_WITH_INSECURE_KEYGUARD = 1 << 5;
-    private static final int VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED = 1 << 12;
+    private static final int NO_DISPLAY = -1;
     private volatile long lastFrameAt;
     private long disconnectedAt;
     private volatile VideoPipe pipe;
@@ -59,6 +59,8 @@ public final class DriveService extends Service implements CarSession.Host, Vide
     private Surface preview;
     private Presentation presentation;
     private VirtualDisplay display;
+    private int displayId = NO_DISPLAY;
+    private boolean hostedDisplay;
     private MediaProjection projection;
     private ParcelFileDescriptor descriptor;
     private PowerManager.WakeLock wake;
@@ -70,6 +72,8 @@ public final class DriveService extends Service implements CarSession.Host, Vide
     private int touches;
     private volatile String state = "准备中", transport = "USB", audioState = "系统音频";
     private volatile int capturedWidth, capturedHeight;
+    private int mirrorWidth, mirrorHeight, mirrorDensity;
+    private DisplayManager.DisplayListener mirrorDisplayListener;
     private int virtualWidth = 1280, virtualHeight = 720, virtualDensity;
     Catalog catalog;
     PanelConnection panels;
@@ -96,6 +100,9 @@ public final class DriveService extends Service implements CarSession.Host, Vide
         lastResult = "";
         capturedWidth = 0;
         capturedHeight = 0;
+        mirrorWidth = 0;
+        mirrorHeight = 0;
+        mirrorDensity = 0;
         try {
             foreground(consent != null);
             current = this;
@@ -109,9 +116,15 @@ public final class DriveService extends Service implements CarSession.Host, Vide
             if (mirror && projection == null) throw new SecurityException("请先授权手机直投");
             if (!mirror) {
                 panels = new PanelConnection(this, text -> main.post(() -> notice(text)));
+                panels.setOnRemoteChanged(() -> main.post(() -> {
+                    if (stopping) return;
+                    if (board != null) board.refresh();
+                    if (!mirror && pipe != null) configure(pipe.width, pipe.height, pipe.fps);
+                }));
                 panels.connect();
             }
             if (!configure(1280, 720, 30)) throw new IOException("无法建立初始显示，请检查视频编码能力");
+            if (mirror) watchMirrorDisplay();
             if (pcm && projection != null) startAudio();
             acquireWakeLock();
             IntentFilter filter = new IntentFilter(UsbManager.ACTION_USB_ACCESSORY_DETACHED);
@@ -185,6 +198,7 @@ public final class DriveService extends Service implements CarSession.Host, Vide
             }
             capturedWidth = width;
             capturedHeight = height;
+            if (mirror) resizeMirrorCapture(width, height);
         }
 
         @Override public void onStop() {
@@ -199,6 +213,90 @@ public final class DriveService extends Service implements CarSession.Host, Vide
             }
         }
     };
+
+    private void watchMirrorDisplay() {
+        if (mirrorDisplayListener != null) return;
+        DisplayManager manager = getSystemService(DisplayManager.class);
+        if (manager == null) return;
+        mirrorDisplayListener = new DisplayManager.DisplayListener() {
+            @Override public void onDisplayAdded(int id) { }
+            @Override public void onDisplayRemoved(int id) { }
+            @Override public void onDisplayChanged(int id) {
+                if (id == Display.DEFAULT_DISPLAY) main.post(DriveService.this::refreshMirrorDisplaySize);
+            }
+        };
+        try {
+            manager.registerDisplayListener(mirrorDisplayListener, main);
+        } catch (RuntimeException unavailable) {
+            mirrorDisplayListener = null;
+            android.util.Log.d("CarLive", "直投方向监听不可用", unavailable);
+        }
+    }
+
+    private synchronized void refreshMirrorDisplaySize() {
+        if (!mirror || stopping) return;
+        int[] size = phoneDisplaySize();
+        resizeMirrorCapture(size[0], size[1]);
+    }
+
+    private int[] phoneDisplaySize() {
+        Point size = new Point();
+        DisplayManager manager = getSystemService(DisplayManager.class);
+        Display display = manager == null ? null : manager.getDisplay(Display.DEFAULT_DISPLAY);
+        if (display != null) {
+            try { display.getRealSize(size); } catch (RuntimeException ignored) { }
+        }
+        if (size.x <= 0 || size.y <= 0) {
+            size.x = getResources().getDisplayMetrics().widthPixels;
+            size.y = getResources().getDisplayMetrics().heightPixels;
+        }
+        if (size.x <= 0 || size.y <= 0) {
+            size.x = 1080;
+            size.y = 2400;
+        }
+        return new int[]{size.x, size.y};
+    }
+
+    private int[] mirrorSourceSize() {
+        if (capturedWidth > 0 && capturedHeight > 0) {
+            return new int[]{capturedWidth, capturedHeight};
+        }
+        return phoneDisplaySize();
+    }
+
+    private int mirrorDensityFor(int captureWidth, int captureHeight) {
+        int base = getResources().getDisplayMetrics().densityDpi;
+        if (base <= 0) base = 320;
+        int[] physical = phoneDisplaySize();
+        float ratio = (float) Math.max(captureWidth, captureHeight)
+                / Math.max(1, Math.max(physical[0], physical[1]));
+        return Math.max(120, Math.min(640, Math.round(base * ratio)));
+    }
+
+    private synchronized void resizeMirrorCapture(int sourceWidth, int sourceHeight) {
+        if (stopping || !mirror || sourceWidth <= 0 || sourceHeight <= 0) return;
+        int[] capture = Geometry.captureSize(sourceWidth, sourceHeight, 1920);
+        if (capture[0] <= 0 || capture[1] <= 0) return;
+        if (capture[0] == mirrorWidth && capture[1] == mirrorHeight) return;
+        int density = mirrorDensityFor(capture[0], capture[1]);
+        VirtualDisplay currentDisplay = display;
+        VideoPipe currentPipe = pipe;
+        if (currentDisplay == null || currentPipe == null) {
+            mirrorWidth = capture[0];
+            mirrorHeight = capture[1];
+            mirrorDensity = density;
+            return;
+        }
+        try {
+            currentDisplay.resize(capture[0], capture[1], density);
+            currentPipe.updateCaptureSize(capture[0], capture[1]);
+            mirrorWidth = capture[0];
+            mirrorHeight = capture[1];
+            mirrorDensity = density;
+        } catch (RuntimeException failed) {
+            android.util.Log.w("CarLive", "直投采集尺寸更新失败", failed);
+        }
+    }
 
     private final BroadcastReceiver detached = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
@@ -317,69 +415,141 @@ public final class DriveService extends Service implements CarSession.Host, Vide
     };
 
     @SuppressLint("WrongConstant")
-    @Override public boolean configure(int width, int height, int fps) {
+    @Override public synchronized boolean configure(int width, int height, int fps) {
         if (width <= 0 || height <= 0 || fps <= 0) return false;
         VideoPipe previous = pipe;
-        if (previous != null && previous.width == width && previous.height == height && previous.fps == fps) return true;
+        if (previous != null && previous.width == width && previous.height == height
+                && previous.fps == fps && displayReady()) return true;
         VideoPipe next = null;
         VirtualDisplay oldDisplay = display;
+        Presentation oldPresentation = presentation;
+        int oldDisplayId = displayId;
+        boolean oldHosted = hostedDisplay;
         VirtualDisplay created = null;
         Presentation nextPresentation = null;
         Dashboard nextBoard = null;
         boolean resized = false;
         boolean rebound = false;
+        boolean detachedFallback = false;
+        boolean nextHosted = false;
+        int attachedHostedId = NO_DISPLAY;
+        int targetDisplayId = NO_DISPLAY;
         int oldWidth = virtualWidth, oldHeight = virtualHeight, oldDensity = virtualDensity;
+        int oldMirrorWidth = mirrorWidth, oldMirrorHeight = mirrorHeight, oldMirrorDensity = mirrorDensity;
+        int captureWidth = 0, captureHeight = 0;
         try {
-            next = new VideoPipe(width, height, fps, this);
-            int density = mirror ? getResources().getDisplayMetrics().densityDpi : Math.max(120, height / 4);
-            if (oldDisplay == null) {
-                if (mirror) {
-                    if (projection == null) throw new IllegalStateException("缺少系统共享授权");
-                    created = projection.createVirtualDisplay("行屏 · 直投", width, height, density,
-                            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, next.surface, null, main);
-                } else {
-                    int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
-                            | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
-                            | VIRTUAL_DISPLAY_FLAG_CAN_SHOW_WITH_INSECURE_KEYGUARD
-                            | VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED;
-                    try {
-                        created = getSystemService(DisplayManager.class).createVirtualDisplay("行屏 · 桌面",
-                                width, height, density, next.surface, flags);
-                    } catch (SecurityException | IllegalArgumentException rejected) {
-                        android.util.Log.w("CarLive", "虚拟屏锁屏标记被系统拒绝，回退基础标记", rejected);
-                        created = getSystemService(DisplayManager.class).createVirtualDisplay("行屏 · 桌面",
-                                width, height, density, next.surface,
-                                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
-                                        | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION);
-                    }
+            int density;
+            if (mirror) {
+                int[] source = mirrorSourceSize();
+                int[] capture = Geometry.captureSize(source[0], source[1], 1920);
+                if (capture[0] <= 0 || capture[1] <= 0) {
+                    throw new IllegalStateException("手机采集画幅无效");
                 }
-                if (created == null) throw new IllegalStateException("虚拟屏不可用");
-                if (!mirror) {
-                    nextPresentation = new Presentation(this, created.getDisplay(),
-                            android.R.style.Theme_Material_NoActionBar_Fullscreen);
-                    Window window = nextPresentation.getWindow();
-                    if (window != null) {
-                        window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
-                                | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                    }
-                    nextBoard = new Dashboard(nextPresentation.getContext(), catalog, panels, this::mediaKey);
-                    nextPresentation.setContentView(nextBoard);
-                    nextPresentation.show();
+                captureWidth = capture[0];
+                captureHeight = capture[1];
+                density = mirrorDensityFor(capture[0], capture[1]);
+                next = new VideoPipe(width, height, fps, capture[0], capture[1], this);
+            } else {
+                density = Math.max(120, height / 4);
+                next = new VideoPipe(width, height, fps, this);
+            }
+            if (mirror) {
+                if (oldDisplay == null) {
+                    if (projection == null) throw new IllegalStateException("缺少系统共享授权");
+                    created = projection.createVirtualDisplay("行屏 · 直投", captureWidth, captureHeight, density,
+                            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, next.surface, null, main);
+                    if (created == null) throw new IllegalStateException("虚拟屏不可用");
+                    targetDisplayId = created.getDisplay().getDisplayId();
+                } else {
+                    oldDisplay.resize(captureWidth, captureHeight, density);
+                    resized = true;
+                    oldDisplay.setSurface(next.surface);
+                    rebound = true;
+                    targetDisplayId = oldDisplay.getDisplay().getDisplayId();
                 }
             } else {
-                oldDisplay.resize(width, height, density);
-                resized = true;
-                oldDisplay.setSurface(next.surface);
-                rebound = true;
+                if (oldDisplay != null && panels != null && panels.ready()) {
+                    try {
+                        oldDisplay.setSurface(null);
+                        detachedFallback = true;
+                    } catch (RuntimeException ignored) { }
+                }
+                int hosted = panels == null ? NO_DISPLAY
+                        : panels.attachDesktop(next.surface, width, height, density);
+                if (hosted != NO_DISPLAY) {
+                    attachedHostedId = hosted;
+                    Display target = getSystemService(DisplayManager.class).getDisplay(hosted);
+                    if (target != null) {
+                        nextHosted = true;
+                        targetDisplayId = hosted;
+                        if (oldPresentation == null || oldDisplayId != hosted) {
+                            nextPresentation = presentationOn(target);
+                            nextBoard = new Dashboard(nextPresentation.getContext(), catalog, panels, this::mediaKey);
+                            nextPresentation.setContentView(nextBoard);
+                            nextPresentation.show();
+                        }
+                    } else {
+                        panels.detachDesktop();
+                        attachedHostedId = NO_DISPLAY;
+                    }
+                }
+                if (!nextHosted) {
+                    if (oldDisplay != null) {
+                        oldDisplay.resize(width, height, density);
+                        resized = true;
+                        oldDisplay.setSurface(next.surface);
+                        rebound = true;
+                        targetDisplayId = oldDisplay.getDisplay().getDisplayId();
+                    } else {
+                        DisplayManager displayManager = getSystemService(DisplayManager.class);
+                        int base = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                                | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION;
+                        int insecureKeyguard = VIRTUAL_DISPLAY_FLAG_CAN_SHOW_WITH_INSECURE_KEYGUARD;
+                        try {
+                            created = displayManager.createVirtualDisplay("行屏 · 桌面", width, height, density,
+                                    next.surface, base | insecureKeyguard);
+                        } catch (SecurityException | IllegalArgumentException rejected) {
+                            created = displayManager.createVirtualDisplay("行屏 · 桌面", width, height, density,
+                                    next.surface, base);
+                        }
+                        if (created == null) throw new IllegalStateException("虚拟屏不可用");
+                        targetDisplayId = created.getDisplay().getDisplayId();
+                    }
+                    if (oldPresentation == null || oldDisplayId != targetDisplayId) {
+                        Display target = getSystemService(DisplayManager.class).getDisplay(targetDisplayId);
+                        if (target == null) throw new IllegalStateException("桌面显示不可访问");
+                        nextPresentation = presentationOn(target);
+                        nextBoard = new Dashboard(nextPresentation.getContext(), catalog, panels, this::mediaKey);
+                        nextPresentation.setContentView(nextBoard);
+                        nextPresentation.show();
+                    }
+                }
             }
             if (!mirror) next.preview(preview);
-            display = oldDisplay != null ? oldDisplay : created;
-            presentation = nextPresentation != null ? nextPresentation : presentation;
-            board = nextBoard != null ? nextBoard : board;
+            display = mirror ? (oldDisplay != null ? oldDisplay : created)
+                    : (nextHosted ? null : (oldDisplay != null ? oldDisplay : created));
+            displayId = targetDisplayId;
+            hostedDisplay = nextHosted;
+            if (nextPresentation != null) {
+                presentation = nextPresentation;
+                board = nextBoard;
+            }
             virtualWidth = width;
             virtualHeight = height;
             virtualDensity = density;
+            if (mirror) {
+                mirrorWidth = captureWidth;
+                mirrorHeight = captureHeight;
+                mirrorDensity = density;
+            }
             pipe = next;
+            if (oldPresentation != null && nextPresentation != null && oldPresentation != nextPresentation) {
+                try { oldPresentation.dismiss(); } catch (RuntimeException ignored) { }
+            }
+            if (oldHosted && !nextHosted && panels != null) panels.detachDesktop();
+            if (oldDisplay != null && nextHosted) {
+                try { oldDisplay.release(); } catch (RuntimeException ignored) { }
+            }
             if (previous != null) {
                 try { previous.close(); } catch (RuntimeException ignored) { }
             }
@@ -387,20 +557,32 @@ public final class DriveService extends Service implements CarSession.Host, Vide
             return true;
         } catch (IOException | RuntimeException unavailable) {
             boolean restored = false;
-            if (oldDisplay != null && resized && oldWidth > 0 && oldHeight > 0) {
+            int restoreWidth = mirror ? oldMirrorWidth : oldWidth;
+            int restoreHeight = mirror ? oldMirrorHeight : oldHeight;
+            int restoreDensity = mirror ? oldMirrorDensity : oldDensity;
+            if (oldDisplay != null && resized && restoreWidth > 0 && restoreHeight > 0) {
                 try {
-                    oldDisplay.resize(oldWidth, oldHeight, oldDensity > 0 ? oldDensity
-                            : Math.max(120, oldHeight / 4));
+                    oldDisplay.resize(restoreWidth, restoreHeight, restoreDensity > 0 ? restoreDensity
+                            : mirror ? getResources().getDisplayMetrics().densityDpi
+                            : Math.max(120, restoreHeight / 4));
                     restored = true;
                 } catch (RuntimeException rollbackFailed) {
                     android.util.Log.w("CarLive", "显示回滚失败", rollbackFailed);
                 }
             }
-            if (oldDisplay != null && previous != null && (restored || rebound)) {
+            if (oldDisplay != null && previous != null && (restored || rebound || detachedFallback)) {
                 try {
                     oldDisplay.setSurface(previous.surface);
                 } catch (RuntimeException rollbackFailed) {
                     android.util.Log.w("CarLive", "显示输出回滚失败", rollbackFailed);
+                }
+            }
+            if (attachedHostedId != NO_DISPLAY && panels != null) {
+                if (oldHosted && oldDisplayId == attachedHostedId && previous != null) {
+                    panels.attachDesktop(previous.surface, previous.width, previous.height,
+                            oldDensity > 0 ? oldDensity : Math.max(120, oldHeight / 4));
+                } else {
+                    panels.detachDesktop();
                 }
             }
             if (nextPresentation != null) {
@@ -413,6 +595,26 @@ public final class DriveService extends Service implements CarSession.Host, Vide
             android.util.Log.w("CarLive", "无法建立视频输出 " + width + "×" + height, unavailable);
             return false;
         }
+    }
+
+    private boolean displayReady() {
+        if (mirror) return display != null;
+        if (hostedDisplay) {
+            return panels != null && panels.ready()
+                    && getSystemService(DisplayManager.class).getDisplay(displayId) != null;
+        }
+        if (panels != null && panels.ready()) return false;
+        return display != null;
+    }
+
+    private Presentation presentationOn(Display target) {
+        Presentation next = new Presentation(this, target,
+                android.R.style.Theme_Material_NoActionBar_Fullscreen);
+        Window window = next.getWindow();
+        if (window != null) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED);
+        }
+        return next;
     }
 
     int width() { return pipe == null ? virtualWidth : pipe.width; }
@@ -473,9 +675,13 @@ public final class DriveService extends Service implements CarSession.Host, Vide
             if (capturedWidth > 0 && capturedHeight > 0) {
                 phone.set(capturedWidth, capturedHeight);
             } else {
-                getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY).getRealSize(phone);
+                DisplayManager displayManager = getSystemService(DisplayManager.class);
+                Display defaultDisplay = displayManager == null
+                        ? null : displayManager.getDisplay(Display.DEFAULT_DISPLAY);
+                if (defaultDisplay == null) return;
+                defaultDisplay.getRealSize(phone);
             }
-            MirrorGestures.connected.gesture(event, Geometry.mirror(event.getX(), event.getY(),
+            MirrorGestures.connected.gesture(event, Geometry.mirrorFill(event.getX(), event.getY(),
                     width(), height(), phone.x, phone.y));
         }
     }
@@ -526,7 +732,7 @@ public final class DriveService extends Service implements CarSession.Host, Vide
                     "CarLive:Display");
             wake.setReferenceCounted(false);
         }
-        if (!wake.isHeld()) wake.acquire();
+        if (!wake.isHeld()) wake.acquire(10 * 60 * 1000L);
     }
 
     private void muteLocalPlayback() {
@@ -577,6 +783,9 @@ public final class DriveService extends Service implements CarSession.Host, Vide
         stopping = true;
         capturedWidth = 0;
         capturedHeight = 0;
+        mirrorWidth = 0;
+        mirrorHeight = 0;
+        mirrorDensity = 0;
         stopSelf();
     }
 
@@ -584,8 +793,18 @@ public final class DriveService extends Service implements CarSession.Host, Vide
         stopping = true;
         capturedWidth = 0;
         capturedHeight = 0;
+        mirrorWidth = 0;
+        mirrorHeight = 0;
+        mirrorDensity = 0;
         current = null;
         main.removeCallbacksAndMessages(null);
+        if (mirrorDisplayListener != null) {
+            try {
+                DisplayManager manager = getSystemService(DisplayManager.class);
+                if (manager != null) manager.unregisterDisplayListener(mirrorDisplayListener);
+            } catch (RuntimeException ignored) { }
+            mirrorDisplayListener = null;
+        }
         try { unregisterReceiver(detached); } catch (IllegalArgumentException ignored) { }
         stopAudio();
         session.reset();
@@ -594,16 +813,16 @@ public final class DriveService extends Service implements CarSession.Host, Vide
         if (descriptor != null) {
             try { descriptor.close(); } catch (IOException ignored) { }
         }
-        if (presentation != null) presentation.dismiss();
-        if (panels != null) panels.close();
-        if (display != null) display.release();
-        if (pipe != null) pipe.close();
+        try { if (presentation != null) presentation.dismiss(); } catch (RuntimeException ignored) { }
+        try { if (panels != null) panels.close(); } catch (RuntimeException ignored) { }
+        try { if (display != null) display.release(); } catch (RuntimeException ignored) { }
+        try { if (pipe != null) pipe.close(); } catch (RuntimeException ignored) { }
         pipe = null;
         if (projection != null) {
-            projection.unregisterCallback(projectionCallback);
-            projection.stop();
+            try { projection.unregisterCallback(projectionCallback); } catch (RuntimeException ignored) { }
+            try { projection.stop(); } catch (RuntimeException ignored) { }
         }
-        if (wake != null && wake.isHeld()) wake.release();
+        try { if (wake != null && wake.isHeld()) wake.release(); } catch (RuntimeException ignored) { }
         stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();
     }

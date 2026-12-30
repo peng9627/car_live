@@ -11,12 +11,18 @@ import android.media.AudioManager;
 import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
 import android.os.Process;
 import android.os.SystemClock;
+import android.view.Display;
 import android.view.InputEvent;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
+
+import org.lsposed.hiddenapibypass.HiddenApiBypass;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.InvocationTargetException;
@@ -26,10 +32,28 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 public final class PaneService extends IPanes.Stub {
-    private final VirtualDisplay[] displays = new VirtualDisplay[2];
+    static final int PROTOCOL_VERSION = 5;
+    private static final int PANEL_COUNT = 2;
+    private static final int DESKTOP_SLOT = 2;
+    private static final int DISPLAY_COUNT = 3;
+    private final VirtualDisplay[] displays = new VirtualDisplay[DISPLAY_COUNT];
     private final Context context;
     private final int owner;
-    private final ComponentName[] activeComponents = new ComponentName[2];
+    private final ComponentName[] activeComponents = new ComponentName[PANEL_COUNT];
+    private final PowerManager.WakeLock[] displayLocks = new PowerManager.WakeLock[DISPLAY_COUNT];
+    private final boolean[] ownPowerGroup = new boolean[DISPLAY_COUNT];
+    private final boolean[] alwaysUnlocked = new boolean[DISPLAY_COUNT];
+    private final long[] lastForceWake = new long[DISPLAY_COUNT];
+    private final long[] lastPowerRecovery = new long[DISPLAY_COUNT];
+    private final long[] lastGlobalWake = new long[DISPLAY_COUNT];
+    private static final long POWER_RECOVERY_INTERVAL = 1500L;
+    private static final long GLOBAL_WAKE_INTERVAL = 5000L;
+    private static final int WAKE_REASON_APPLICATION = 2;
+    private static final int GO_TO_SLEEP_REASON_APPLICATION = 0;
+    private Handler powerHandler;
+    private DisplayManager powerManager;
+    private DisplayManager.DisplayListener powerListener;
+    private boolean powerWatchStarted;
     private Object input;
     private Method inject, displayId;
     private volatile int capabilities = 0;
@@ -41,7 +65,16 @@ public final class PaneService extends IPanes.Stub {
     private static final int RESIZE_MODE_USER_FORCED = 3;
     private static final int RESIZE_MODE_FORCE_RESIZEABLE = 4;
     private static final int INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH = 2;
+    private static final int FLAG_OWN_DISPLAY_GROUP = 1 << 11;
+    private static final int FLAG_ALWAYS_UNLOCKED = 1 << 12;
+    private static final int DISPLAY_FLAG_ALWAYS_UNLOCKED = 1 << 9;
     private record TaskEntry(int id, String packageName) { }
+
+    static {
+        try {
+            HiddenApiBypass.setHiddenApiExemptions("");
+        } catch (Throwable ignored) { }
+    }
 
     public PaneService(Context context) {
         this.context = context;
@@ -60,7 +93,313 @@ public final class PaneService extends IPanes.Stub {
         return DisplayManager.class.getConstructor(Context.class).newInstance(shell);
     }
 
-    private static boolean hasSlot(int slot) { return slot >= 0 && slot < 2; }
+    private Handler powerHandler() {
+        if (powerHandler == null) {
+            Looper looper = Looper.getMainLooper();
+            if (looper == null) throw new IllegalStateException("缺少主线程 Looper");
+            powerHandler = new Handler(looper);
+        }
+        return powerHandler;
+    }
+
+    private final Runnable powerGuard = new Runnable() {
+        @Override public void run() {
+            ensureDisplayLocks();
+            if (hasDisplays()) powerHandler().postDelayed(this, 1000L);
+        }
+    };
+
+    private boolean hasDisplays() {
+        synchronized (this) {
+            for (VirtualDisplay display : displays) {
+                if (display != null) return true;
+            }
+        }
+        return false;
+    }
+
+    private void watchDisplayPower() {
+        if (!powerWatchStarted) {
+            try {
+                if (powerManager == null) powerManager = manager();
+                DisplayManager.DisplayListener listener = new DisplayManager.DisplayListener() {
+                    @Override public void onDisplayAdded(int displayId) { }
+                    @Override public void onDisplayRemoved(int displayId) { }
+                    @Override public void onDisplayChanged(int displayId) {
+                        refreshDisplayPower(displayId);
+                    }
+                };
+                powerManager.registerDisplayListener(listener, powerHandler());
+                powerListener = listener;
+                powerWatchStarted = true;
+            } catch (ReflectiveOperationException | RuntimeException unavailable) {
+                android.util.Log.d("CarLive", "副屏电源监听不可用: "
+                        + unavailable.getClass().getSimpleName());
+            }
+        }
+        Handler handler = powerHandler();
+        handler.removeCallbacks(powerGuard);
+        handler.postDelayed(powerGuard, 1000L);
+        ensureDisplayLocks();
+    }
+
+    private synchronized void ensureDisplayLocks() {
+        VirtualDisplay[] snapshot;
+        synchronized (this) {
+            snapshot = displays.clone();
+        }
+        for (int slot = 0; slot < snapshot.length; slot++) {
+            VirtualDisplay display = snapshot[slot];
+            if (display != null && ownPowerGroup[slot]) {
+                int displayId = display.getDisplay().getDisplayId();
+                boolean awake = displayState(displayId) == Display.STATE_ON;
+                holdDisplayAwake(slot, displayId, !awake);
+                if (!awake && displayState(displayId) != Display.STATE_ON) {
+                    recoverDisplayPower(slot, displayId);
+                }
+            }
+        }
+    }
+
+    private synchronized void refreshDisplayPower(int displayId) {
+        VirtualDisplay[] snapshot;
+        synchronized (this) {
+            snapshot = displays.clone();
+        }
+        for (int slot = 0; slot < snapshot.length; slot++) {
+            VirtualDisplay display = snapshot[slot];
+            if (display != null && display.getDisplay().getDisplayId() == displayId) {
+                applyDisplayPowerPolicy(slot, displayId, -1);
+            }
+        }
+    }
+
+    private int[] readDisplayInfo(int displayId) {
+        try {
+            Object global = Class.forName("android.hardware.display.DisplayManagerGlobal")
+                    .getMethod("getInstance").invoke(null);
+            Object info = global.getClass().getMethod("getDisplayInfo", int.class)
+                    .invoke(global, displayId);
+            if (info == null) return null;
+            int groupId = -1;
+            int flags = -1;
+            try { groupId = info.getClass().getField("displayGroupId").getInt(info); }
+            catch (NoSuchFieldException ignored) { }
+            try { flags = info.getClass().getField("flags").getInt(info); }
+            catch (NoSuchFieldException ignored) { }
+            return new int[]{groupId, flags};
+        } catch (ReflectiveOperationException | RuntimeException unavailable) {
+            android.util.Log.d("CarLive", "读取副屏电源信息失败: "
+                    + unavailable.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    private void applyDisplayPowerPolicy(int slot, int displayId, int extra) {
+        int[] info = readDisplayInfo(displayId);
+        boolean grouped = extra >= 0
+                ? (extra & FLAG_OWN_DISPLAY_GROUP) != 0
+                : ownPowerGroup[slot];
+        if (info != null && info[0] >= 0) grouped = info[0] != 0;
+        ownPowerGroup[slot] = grouped;
+
+        boolean unlocked = extra >= 0
+                ? (extra & FLAG_ALWAYS_UNLOCKED) != 0
+                : alwaysUnlocked[slot];
+        if (info != null && info[1] >= 0) {
+            unlocked = (info[1] & DISPLAY_FLAG_ALWAYS_UNLOCKED) != 0;
+        }
+        alwaysUnlocked[slot] = unlocked;
+
+        android.util.Log.i("CarLive", "副屏电源策略 slot=" + slot + " display=" + displayId
+                + " ownGroup=" + grouped + " alwaysUnlocked=" + unlocked);
+
+        if (grouped) {
+            boolean awake = displayState(displayId) == Display.STATE_ON;
+            holdDisplayAwake(slot, displayId, !awake);
+            if (!awake && displayState(displayId) != Display.STATE_ON) {
+                recoverDisplayPower(slot, displayId);
+            }
+        } else {
+            releaseDisplayLock(slot);
+        }
+        capabilityMessage = displayCapabilityMessage();
+    }
+
+    private void holdDisplayAwake(int slot, int displayId, boolean forceWake) {
+        if (Build.VERSION.SDK_INT < 34) return;
+        PowerManager.WakeLock existing = displayLocks[slot];
+        long now = SystemClock.elapsedRealtime();
+        if (forceWake && now - lastForceWake[slot] < POWER_RECOVERY_INTERVAL) {
+            forceWake = false;
+        }
+        if (existing != null && existing.isHeld() && !forceWake) return;
+        PowerManager.WakeLock created = null;
+        try {
+            PowerManager power = context.getSystemService(PowerManager.class);
+            if (power == null) throw new IllegalStateException("PowerManager 不可用");
+            Method method = PowerManager.class.getMethod("newWakeLock",
+                    int.class, String.class, int.class);
+            int flags = PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                    | (forceWake ? PowerManager.ACQUIRE_CAUSES_WAKEUP : 0);
+            Object object = method.invoke(power, flags,
+                    "CarLive:Panel-" + slot, displayId);
+            if (!(object instanceof PowerManager.WakeLock)) {
+                throw new IllegalStateException("WakeLock 类型异常");
+            }
+            created = (PowerManager.WakeLock) object;
+            created.setReferenceCounted(false);
+            created.acquire(2 * 60 * 1000L);
+            if (forceWake) lastForceWake[slot] = now;
+        } catch (InvocationTargetException rejected) {
+            Throwable cause = rejected.getCause() == null ? rejected : rejected.getCause();
+            android.util.Log.w("CarLive", "副屏熄屏保活被系统拒绝: "
+                    + cause.getClass().getSimpleName(), cause);
+            if (created != null) {
+                try { created.release(); } catch (RuntimeException ignored) { }
+            }
+            return;
+        } catch (ReflectiveOperationException | RuntimeException unavailable) {
+            android.util.Log.w("CarLive", "副屏熄屏保活不可用: "
+                    + unavailable.getClass().getSimpleName(), unavailable);
+            if (created != null) {
+                try { created.release(); } catch (RuntimeException ignored) { }
+            }
+            return;
+        }
+        displayLocks[slot] = created;
+        if (existing != null && existing != created) {
+            try {
+                if (existing.isHeld()) existing.release();
+            } catch (RuntimeException ignored) { }
+        }
+        android.util.Log.i("CarLive", "副屏熄屏保活已启用 slot=" + slot
+                + " display=" + displayId + " unlocked=" + alwaysUnlocked[slot]
+                + (forceWake ? " forceWake=true" : ""));
+    }
+
+    private int displayState(int displayId) {
+        try {
+            DisplayManager manager = context.getSystemService(DisplayManager.class);
+            Display display = manager == null ? null : manager.getDisplay(displayId);
+            if (display != null) return display.getState();
+        } catch (RuntimeException ignored) { }
+        return Display.STATE_UNKNOWN;
+    }
+
+    private void recoverDisplayPower(int slot, int displayId) {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastPowerRecovery[slot] < POWER_RECOVERY_INTERVAL) return;
+        lastPowerRecovery[slot] = now;
+        if (tryWakeDisplay(displayId)) return;
+        if (tryRequestDisplayPower(displayId)) return;
+        if (tryGlobalWakeAndRestorePhone(slot)) return;
+        android.util.Log.d("CarLive", "副屏熄屏恢复暂不可用 display=" + displayId);
+    }
+
+    private boolean tryWakeDisplay(int displayId) {
+        if (Build.VERSION.SDK_INT < 36) return false;
+        try {
+            PowerManager power = context.getSystemService(PowerManager.class);
+            if (power == null) return false;
+            Method wakeUp = PowerManager.class.getMethod("wakeUp",
+                    long.class, int.class, String.class, int.class);
+            wakeUp.invoke(power, SystemClock.uptimeMillis(), WAKE_REASON_APPLICATION,
+                    "CarLive:Panel-" + displayId, displayId);
+            return true;
+        } catch (ReflectiveOperationException | RuntimeException unavailable) {
+            android.util.Log.d("CarLive", "按显示唤醒不可用 display=" + displayId + " "
+                    + unavailable.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    private boolean tryRequestDisplayPower(int displayId) {
+        try {
+            Object global = Class.forName("android.hardware.display.DisplayManagerGlobal")
+                    .getMethod("getInstance").invoke(null);
+            try {
+                Method state = global.getClass().getMethod("requestDisplayPower",
+                        int.class, int.class);
+                state.invoke(global, displayId, Display.STATE_ON);
+                return true;
+            } catch (ReflectiveOperationException | RuntimeException unavailable) {
+                android.util.Log.d("CarLive", "按状态请求副屏电源不可用 "
+                        + unavailable.getClass().getSimpleName());
+            }
+            try {
+                Method power = global.getClass().getMethod("requestDisplayPower",
+                        int.class, boolean.class);
+                power.invoke(global, displayId, true);
+                return true;
+            } catch (ReflectiveOperationException | RuntimeException unavailable) {
+                android.util.Log.d("CarLive", "开关式副屏电源请求不可用 "
+                        + unavailable.getClass().getSimpleName());
+            }
+        } catch (ReflectiveOperationException | RuntimeException unavailable) {
+            android.util.Log.d("CarLive", "无法访问副屏显示服务 display=" + displayId + " "
+                    + unavailable.getClass().getSimpleName());
+        }
+        return false;
+    }
+
+    private boolean tryGlobalWakeAndRestorePhone(int slot) {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastGlobalWake[slot] < GLOBAL_WAKE_INTERVAL) return false;
+        if (displayState(Display.DEFAULT_DISPLAY) == Display.STATE_ON) return false;
+        try {
+            PowerManager power = context.getSystemService(PowerManager.class);
+            if (power == null) return false;
+            Method goToSleep = PowerManager.class.getMethod("goToSleep",
+                    int.class, long.class, int.class, int.class);
+            Method wakeUp = PowerManager.class.getMethod("wakeUp",
+                    long.class, int.class, String.class);
+            lastGlobalWake[slot] = now;
+            wakeUp.invoke(power, SystemClock.uptimeMillis(), WAKE_REASON_APPLICATION,
+                    "CarLive:Panel-" + slot);
+            goToSleep.invoke(power, Display.DEFAULT_DISPLAY, SystemClock.uptimeMillis(),
+                    GO_TO_SLEEP_REASON_APPLICATION, 0);
+            return true;
+        } catch (ReflectiveOperationException | RuntimeException unavailable) {
+            android.util.Log.d("CarLive", "全局唤醒回退不可用 "
+                    + unavailable.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    private void releaseDisplayLock(int slot) {
+        PowerManager.WakeLock lock = displayLocks[slot];
+        displayLocks[slot] = null;
+        if (lock == null) return;
+        try {
+            if (lock.isHeld()) lock.release();
+        } catch (RuntimeException unavailable) {
+            android.util.Log.d("CarLive", "释放副屏唤醒锁失败: "
+                    + unavailable.getClass().getSimpleName());
+        }
+    }
+
+    private String displayCapabilityMessage() {
+        int active = 0, grouped = 0, locked = 0, unlocked = 0, sleeping = 0;
+        for (int slot = 0; slot < displays.length; slot++) {
+            if (displays[slot] == null) continue;
+            active++;
+            if (ownPowerGroup[slot]) grouped++;
+            if (alwaysUnlocked[slot]) unlocked++;
+            PowerManager.WakeLock lock = displayLocks[slot];
+            if (lock != null && lock.isHeld()) locked++;
+            if (displayState(displays[slot].getDisplay().getDisplayId()) != Display.STATE_ON) sleeping++;
+        }
+        if (active == 0) return "虚拟屏可用";
+        if (Build.VERSION.SDK_INT < 34) return "副屏可用 · 系统版本不支持熄屏保活";
+        if (grouped < active) return "副屏可用 · 未获得独立电源组，熄屏后可能黑屏";
+        if (locked < active) return "副屏可用 · 熄屏保活未启用";
+        if (sleeping > 0) return "副屏可用 · 正在恢复熄屏后的显示";
+        if (unlocked < active) return "副屏可用 · 熄屏保活已启用，锁屏后可能隐藏";
+        return "副屏可用 · 熄屏保活已启用";
+    }
+
+    private static boolean hasSlot(int slot) { return slot >= 0 && slot < PANEL_COUNT; }
 
     private void probeCapabilities() {
         int mask = CAP_DISPLAY;
@@ -103,6 +442,16 @@ public final class PaneService extends IPanes.Stub {
     @Override public synchronized int attach(int slot, Surface surface, int width, int height, int dpi) {
         checkCaller();
         if (!hasSlot(slot) || surface == null) return -1;
+        return attachDisplay(slot, surface, width, height, dpi);
+    }
+
+    @Override public synchronized int attachDesktop(Surface surface, int width, int height, int dpi) {
+        checkCaller();
+        if (surface == null) return -1;
+        return attachDisplay(DESKTOP_SLOT, surface, width, height, dpi);
+    }
+
+    private int attachDisplay(int slot, Surface surface, int width, int height, int dpi) {
         if (capabilities == 0) probeCapabilities();
         long identity = Binder.clearCallingIdentity();
         try {
@@ -111,32 +460,45 @@ public final class PaneService extends IPanes.Stub {
             if (existing != null) {
                 existing.resize(width, height, dpi);
                 existing.setSurface(surface);
-                forceDisplayFullscreen(existing.getDisplay().getDisplayId());
-                return existing.getDisplay().getDisplayId();
+                int displayId = existing.getDisplay().getDisplayId();
+                applyDisplayPowerPolicy(slot, displayId, -1);
+                forceDisplayFullscreen(displayId);
+                watchDisplayPower();
+                return displayId;
             }
             DisplayManager manager = manager();
-            // 独立桌面不是演示屏。声明 PRESENTATION 会让部分应用另建外屏 Presentation 窗口，
-            // 滑动后可能只剩视频层，应用控件和触控焦点会丢失。
+            // 第三方应用副屏不能声明 PRESENTATION，否则部分应用会另建外屏窗口并丢失控件；
+            // 主桌面由 Presentation 承载，需要该标记才能显示。
             int base = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
                     | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY;
-            // AOSP 的独立焦点、显示组与触摸标记在厂商系统上可能被拒绝，依次减少可选标记。
-            int keyguard = 1 << 5, touch = 1 << 6, rotates = 1 << 7, trusted = 1 << 10,
+            if (slot == DESKTOP_SLOT) base |= DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION;
+            // 独立显示组和唤醒锁让电源键只关闭手机默认屏幕；厂商若拒绝标记则逐级回退。
+            int touch = 1 << 6, rotates = 1 << 7, trusted = 1 << 10,
                     group = 1 << 11, alwaysUnlocked = 1 << 12, focus = 1 << 14;
-            int[] options = {keyguard | touch | rotates | trusted | group | alwaysUnlocked | focus,
-                    keyguard | touch | rotates | trusted | group | alwaysUnlocked,
-                    keyguard | touch | rotates | trusted | group, keyguard | touch | rotates | trusted,
-                    keyguard | touch | rotates, keyguard | touch, touch, 0};
+            int[] options = {touch | rotates | trusted | group | alwaysUnlocked | focus,
+                    touch | rotates | trusted | group | alwaysUnlocked,
+                    touch | rotates | trusted | group, touch | rotates | trusted,
+                    touch | rotates, touch, 0};
             for (int extra : options) {
+                VirtualDisplay created = null;
                 try {
-                    VirtualDisplay created = manager.createVirtualDisplay("CarLive-" + slot,
+                    String name = slot == DESKTOP_SLOT ? "CarLive-desktop" : "CarLive-" + slot;
+                    created = manager.createVirtualDisplay(name,
                             width, height, dpi, surface, base | extra);
                     if (created != null) {
                         displays[slot] = created;
-                        forceDisplayFullscreen(created.getDisplay().getDisplayId());
-                        preferLocalKeyboard(created.getDisplay().getDisplayId());
-                        return created.getDisplay().getDisplayId();
+                        int displayId = created.getDisplay().getDisplayId();
+                        applyDisplayPowerPolicy(slot, displayId, extra);
+                        forceDisplayFullscreen(displayId);
+                        preferLocalKeyboard(displayId);
+                        watchDisplayPower();
+                        return displayId;
                     }
-                } catch (SecurityException | IllegalArgumentException refused) {
+                } catch (RuntimeException refused) {
+                    if (created != null) {
+                        if (displays[slot] == created) displays[slot] = null;
+                        try { created.release(); } catch (RuntimeException ignored) { }
+                    }
                     capabilityMessage = "创建副屏被系统拒绝 · " + refused.getClass().getSimpleName();
                 }
             }
@@ -166,6 +528,22 @@ public final class PaneService extends IPanes.Stub {
         checkCaller();
         if (!hasSlot(slot)) return;
         if (displays[slot] != null) displays[slot].setSurface(null);
+    }
+
+    @Override public synchronized void detachDesktop() {
+        checkCaller();
+        releaseDisplay(DESKTOP_SLOT);
+    }
+
+    private void releaseDisplay(int slot) {
+        releaseDisplayLock(slot);
+        if (displays[slot] != null) {
+            try { displays[slot].release(); } catch (RuntimeException ignored) { }
+        }
+        displays[slot] = null;
+        ownPowerGroup[slot] = false;
+        alwaysUnlocked[slot] = false;
+        capabilityMessage = displayCapabilityMessage();
     }
 
     @Override public synchronized void background(int slot) {
@@ -474,26 +852,44 @@ public final class PaneService extends IPanes.Stub {
 
     @Override public boolean launch(int slot, String name) {
         checkCaller();
-        if (!hasSlot(slot)) return false;
-        ComponentName component = ComponentName.unflattenFromString(name);
-        int destination;
-        Point size = new Point();
-        synchronized (this) {
-            if (component == null || displays[slot] == null) return false;
-            destination = displays[slot].getDisplay().getDisplayId();
-            displays[slot].getDisplay().getRealSize(size);
-        }
-        suspendTasksBeforeLaunch(destination, component.getPackageName());
-        pausePreviousMedia(slot, component);
-        if (launchActivity(component, destination, true)) {
+        long identity = Binder.clearCallingIdentity();
+        try {
+            if (!hasSlot(slot)) return false;
+            ComponentName component = ComponentName.unflattenFromString(name);
+            int destination;
+            Point size = new Point();
+            synchronized (this) {
+                if (component == null || displays[slot] == null) return false;
+                destination = displays[slot].getDisplay().getDisplayId();
+                displays[slot].getDisplay().getRealSize(size);
+            }
+            suspendTasksBeforeLaunch(destination, component.getPackageName());
+            pausePreviousMedia(slot, component);
+            boolean freshTask = !hasTaskOnDisplay(component, destination)
+                    && hasTaskOnDisplay(component, -1);
+            if (launchActivity(component, destination, true, freshTask)) {
+                normalizeTask(component, destination, size.x, size.y);
+                activeComponents[slot] = component;
+                return true;
+            }
+            if (!launchActivity(component, destination, false, freshTask)) return false;
             normalizeTask(component, destination, size.x, size.y);
             activeComponents[slot] = component;
             return true;
+        } finally {
+            Binder.restoreCallingIdentity(identity);
         }
-        if (!launchActivity(component, destination, false)) return false;
-        normalizeTask(component, destination, size.x, size.y);
-        activeComponents[slot] = component;
-        return true;
+    }
+
+    private boolean hasTaskOnDisplay(ComponentName component, int display) {
+        try {
+            Class<?> serviceType = Class.forName("android.app.IActivityTaskManager");
+            return findTaskId(serviceType, tasks(), component, display) != null;
+        } catch (ReflectiveOperationException | RuntimeException unavailable) {
+            android.util.Log.d("CarLive", "读取副屏任务失败: "
+                    + unavailable.getClass().getSimpleName());
+            return false;
+        }
     }
 
     private void suspendTasksBeforeLaunch(int display, String keepPackage) {
@@ -549,18 +945,6 @@ public final class PaneService extends IPanes.Stub {
             Object service = tasks();
             for (int attempt = 0; attempt < 60; attempt++) {
                 Integer taskId = findTaskId(serviceType, service, component, display);
-                if (taskId == null) {
-                    taskId = findTaskId(serviceType, service, component, -1);
-                    if (taskId != null) {
-                        try {
-                            serviceType.getMethod("moveRootTaskToDisplay", int.class, int.class)
-                                    .invoke(service, taskId, display);
-                        } catch (ReflectiveOperationException | RuntimeException unavailable) {
-                            android.util.Log.d("CarLive", "应用任务迁移到副屏失败: "
-                                    + unavailable.getClass().getSimpleName());
-                        }
-                    }
-                }
                 if (taskId != null) {
                     try {
                         serviceType.getMethod("setTaskResizeable", int.class, int.class)
@@ -615,7 +999,8 @@ public final class PaneService extends IPanes.Stub {
         return null;
     }
 
-    private boolean launchActivity(ComponentName component, int display, boolean freeform) {
+    private boolean launchActivity(ComponentName component, int display, boolean freeform,
+                                   boolean freshTask) {
         List<String> command = new ArrayList<>();
         command.add("/system/bin/am");
         command.add("start");
@@ -629,6 +1014,7 @@ public final class PaneService extends IPanes.Stub {
             command.add("--activityType");
             command.add("1");
         }
+        if (freshTask) command.add("--activity-multiple-task");
         command.add("-a");
         command.add("android.intent.action.MAIN");
         command.add("-c");
@@ -760,10 +1146,24 @@ public final class PaneService extends IPanes.Stub {
     }
 
     private void release() {
-        for (int slot = 0; slot < displays.length; slot++) {
-            if (displays[slot] != null) displays[slot].release();
-            displays[slot] = null;
+        if (powerHandler != null) powerHandler.removeCallbacks(powerGuard);
+        if (powerManager != null && powerListener != null) {
+            try { powerManager.unregisterDisplayListener(powerListener); }
+            catch (RuntimeException ignored) { }
         }
+        powerListener = null;
+        powerWatchStarted = false;
+        powerManager = null;
+        for (int slot = 0; slot < displays.length; slot++) {
+            releaseDisplayLock(slot);
+            if (displays[slot] != null) {
+                try { displays[slot].release(); } catch (RuntimeException ignored) { }
+            }
+            displays[slot] = null;
+            ownPowerGroup[slot] = false;
+            alwaysUnlocked[slot] = false;
+        }
+        capabilityMessage = "虚拟屏可用";
     }
 
     @Override public synchronized void destroy() {

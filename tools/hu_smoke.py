@@ -35,7 +35,10 @@ def read_exact(channel, size):
         raise ValueError("报文长度无效")
     data = bytearray()
     while len(data) < size:
-        block = channel.recv(size - len(data))
+        try:
+            block = channel.recv(size - len(data))
+        except socket.timeout as error:
+            raise TimeoutError("等待手机数据超时") from error
         if not block:
             raise EOFError("手机已断开")
         data.extend(block)
@@ -117,10 +120,13 @@ def run(args):
     bridge = [shutil.which("adb") or str(sdk / "platform-tools/adb"), "-s", args.serial]
     with contextlib.ExitStack() as stack:
         lanes = []
+        read_timeout = max(15.0, args.seconds + 10.0)
         for remote in [7240, 8240, 9240, 9241, 9242, 9340]:
             port = subprocess.check_output(bridge + ["forward", "tcp:0", f"tcp:{remote}"], text=True).strip()
             stack.callback(subprocess.run, bridge + ["forward", "--remove", f"tcp:{port}"], check=False)
-            lanes.append(stack.enter_context(socket.create_connection(("127.0.0.1", int(port)), 12)))
+            connection = socket.create_connection(("127.0.0.1", int(port)), 12)
+            connection.settimeout(read_timeout)
+            lanes.append(stack.enter_context(connection))
         command, video, media, _, _, control = lanes
         send(command, 0x18001, fields(1, 0))
         wait_reply(command, 0x10002, fields(1))

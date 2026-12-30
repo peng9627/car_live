@@ -17,4 +17,6 @@ interface IPanes {
     int capabilities() = 10;
     String capabilityMessage() = 11;
     void background(int slot) = 12;
+    int attachDesktop(in Surface surface, int width, int height, int dpi) = 13;
+    void detachDesktop() = 14;
 }

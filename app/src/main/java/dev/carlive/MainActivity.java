@@ -9,7 +9,10 @@ import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Insets;
 import android.graphics.Matrix;
@@ -67,7 +70,14 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private boolean started;
     private boolean collapsed;
     private boolean waitingForUsb;
+    private boolean packageReceiverRegistered;
     private int lastWidth, lastHeight;
+    private final BroadcastReceiver packageReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            catalog.reload(MainActivity.this);
+            reload();
+        }
+    };
     private final Runnable update = new Runnable() {
         @Override public void run() {
             refresh();
@@ -191,6 +201,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         LinearLayout line = row(page, 0);
         ImageView mark = new ImageView(this);
         mark.setImageResource(R.drawable.mark);
+        mark.setContentDescription("行屏应用图标");
         line.addView(mark, new LinearLayout.LayoutParams(dp(36), dp(36)));
         portion(line, text("行屏", TITLE, INK, true), 1, 0);
         TextView badge = text("CarLife  /  USB", LABEL, ACCENT, true);
@@ -261,7 +272,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         heading(scenes, "双屏控制");
         accessInfo = text("", LABEL, MUTED, false);
         place(scenes, accessInfo, 6, 0);
-        permission = action("授权 Shizuku", this::grant);
+        permission = action("启动副屏服务", this::grant);
         place(scenes, permission, 10, 48);
         LinearLayout targets = row(scenes, GAP);
         left = action("", () -> choose(0));
@@ -383,7 +394,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
 
     private void transfer() {
         if (attached == null || attached.panels == null || !attached.panels.ready()) {
-            toast("请先开启独立桌面并授权双屏"); return;
+            toast("请先开启独立桌面并启动副屏服务"); return;
         }
         attached.panels.recent(result -> main.post(() -> {
             if (isFinishing() || isDestroyed()) return;
@@ -410,16 +421,23 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     };
 
     private void grant() {
-        if (!Shizuku.pingBinder()) {
-            Intent manager = getPackageManager().getLaunchIntentForPackage("moe.shizuku.privileged.api");
-            if (manager != null) startActivity(manager);
-            else new AlertDialog.Builder(this).setTitle("需要 Shizuku 13 或更新版本")
-                    .setMessage("独立运行第三方应用需要 Shizuku 的调试权限。普通应用无法自动启动 Shizuku。非 Root 手机首次启动通常需要 ADB 调试权限，车上没有 Wi-Fi 时可上车前用电脑 USB ADB 启动，启动后行车期间通常不需要 Wi-Fi。手机重启后通常需要再次启动。独立桌面和手机直投本身不依赖 Shizuku。")
-                    .setPositiveButton("知道了", null).show();
-        } else if (!PanelConnection.authorized()) {
-            try { Shizuku.requestPermission(PRIVILEGE); }
-            catch (RuntimeException refused) { toast("请在 Shizuku 内检查授权"); }
-        } else if (attached != null && attached.panels != null) attached.panels.connect();
+        if (attached != null && attached.panels != null) attached.panels.connect();
+        if (attached != null && attached.panels != null && attached.panels.ready()) {
+            refresh();
+            return;
+        }
+        if (PanelConnection.embeddedAvailable()) {
+            toast("内置副屏服务已就绪，开启独立桌面后会自动连接");
+            refresh();
+            return;
+        }
+        if (PanelConnection.authorized()) {
+            if (attached != null && attached.panels != null) attached.panels.connect();
+            else toast("已获 Shizuku 授权，开启独立桌面后会自动连接");
+            refresh();
+            return;
+        }
+        startActivity(new Intent(this, WirelessStartActivity.class));
     }
 
     @Override protected void onSaveInstanceState(Bundle out) {
@@ -533,8 +551,8 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             if (running) heroHint.setText(service.allowInput && MirrorGestures.connected != null
                     ? "已允许本次反控 · 留意手机通知隐私" : "仅共享画面 · 留意手机通知隐私");
             else heroHint.setText(Build.VERSION.SDK_INT >= 34
-                    ? "共享整个手机屏幕。缩放和黑边由系统或厂商决定；Android 14 及以上可按系统回报的实际采集尺寸映射反控。启用触控辅助后可选择反控。"
-                    : "共享整个手机屏幕。缩放和黑边由系统或厂商决定；当前版本按主屏尺寸估算反控坐标。启用触控辅助后可选择反控。");
+                    ? "共享整个手机屏幕，按比例铺满车机画面，超出边缘会裁剪，建议横屏使用；Android 14 及以上按实际采集尺寸映射反控。启用触控辅助后可选择反控。"
+                    : "共享整个手机屏幕，按比例铺满车机画面，超出边缘会裁剪，建议横屏使用；当前版本按主屏尺寸估算反控坐标。启用触控辅助后可选择反控。");
         } else {
             heroHint.setText(!live ? "桌面预览 · 手机可独立使用其他应用" :
                     collapsed ? "展开实时预览" : "收起预览   ·   轻触画面可遥控桌面");
@@ -546,13 +564,19 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         primary.setText(running ? "停止投屏" : "开启有线投屏");
         style(primary, running ? RAISED : ACCENT, running ? WARN : DARK);
         scenes.setVisibility(straight ? View.GONE : View.VISIBLE);
+        boolean embedded = PanelConnection.embeddedAvailable();
+        boolean outdated = PanelConnection.embeddedOutdated();
         boolean authorized = PanelConnection.authorized();
         boolean ready = running && service.panels != null && service.panels.ready();
         if (ready) service.panels.refreshDiagnostics();
-        accessInfo.setText(ready ? "独立副屏已连接 · " + service.panels.diagnostics() :
-                authorized ? "已获 Shizuku 授权 · 开启投屏后连接副屏" : "第三方应用分屏和任务迁移需要 Shizuku 授权");
-        permission.setVisibility(authorized ? View.GONE : View.VISIBLE);
-        permission.setText(Shizuku.pingBinder() ? "授权 Shizuku" : "设置 Shizuku");
+        String source = ready && service.panels.embedded() ? "内置副屏服务已连接 · " : "Shizuku 副屏服务已连接 · ";
+        accessInfo.setText(ready ? source + service.panels.diagnostics() :
+                outdated ? "内置副屏服务版本较旧 · 请点「启动副屏服务」重新启动" :
+                embedded ? "内置副屏服务已就绪 · 开启投屏后连接副屏" :
+                authorized ? "已获 Shizuku 授权 · 开启投屏后连接副屏" :
+                "第三方应用分屏和任务迁移需要先在手机内启动副屏服务");
+        permission.setVisibility(embedded || authorized ? View.GONE : View.VISIBLE);
+        permission.setText("启动副屏服务");
         left.setText(getString(R.string.left_slot, catalog.title(0)));
         right.setText(getString(R.string.right_slot, catalog.title(1)));
         ratio.setText(catalog.ratio() == 60 ? "比例 6:4" : "比例 5:5");
@@ -565,6 +589,17 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     @Override protected void onStart() {
         super.onStart();
         started = true;
+        if (!packageReceiverRegistered) {
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_PACKAGE_ADDED);
+            filter.addAction(Intent.ACTION_PACKAGE_REMOVED);
+            filter.addAction(Intent.ACTION_PACKAGE_CHANGED);
+            filter.addAction(Intent.ACTION_PACKAGE_REPLACED);
+            filter.addDataScheme("package");
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(packageReceiver, filter, RECEIVER_NOT_EXPORTED);
+            else registerReceiver(packageReceiver, filter);
+            packageReceiverRegistered = true;
+        }
         main.post(update);
         if (attached != null && !collapsed && surface != null) attached.preview(surface);
     }
@@ -572,6 +607,10 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     @Override protected void onStop() {
         started = false;
         main.removeCallbacks(update);
+        if (packageReceiverRegistered) {
+            unregisterReceiver(packageReceiver);
+            packageReceiverRegistered = false;
+        }
         if (attached != null) attached.preview(null);
         super.onStop();
     }

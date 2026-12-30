@@ -176,6 +176,14 @@ public class CarLifeTest implements CarSession.Host {
         assertEquals(0x1004b, latest().id());
     }
 
+    @Test public void rejectedChannelCannotStartVideo() throws Exception {
+        send(0x18001, 1, 0);
+        session.receive(new Packet(0x18027, 0,
+                new Proto().string(4, "20000000").bytes()));
+        assertThrows(IOException.class, () -> send(0x18007, 1280, 720, 30));
+        assertFalse(session.active());
+    }
+
     @Test public void encryptionFeatureWaitsForAuthenticationAndParsesNestedEntries() throws Exception {
         send(0x18001, 4, 1);
         Proto feature = new Proto().number(1, 2)
@@ -266,6 +274,12 @@ public class CarLifeTest implements CarSession.Host {
         assertEquals(14, key);
     }
 
+    @Test public void partialSecondTouchIsIgnored() throws Exception {
+        start();
+        send(0x68001, 0, 100, 200, 300);
+        assertEquals(0, events);
+    }
+
     @Test public void pcmIsAnnouncedBeforeDataAndOnReconnect() throws Exception {
         start();
         int count = output.size();
@@ -284,17 +298,44 @@ public class CarLifeTest implements CarSession.Host {
         assertEquals(0x30001, output.get(count).id());
     }
 
-    @Test public void phonePortraitBlackBarsAreNotInteractive() {
-        assertNull(Geometry.mirror(30, 360, 1280, 720, 1080, 2400));
+    @Test public void phonePortraitCoverCropsAndMapsCenter() {
+        assertArrayEquals(new float[]{25.3125f, 1200}, Geometry.mirror(30, 360, 1280, 720, 1080, 2400), .01f);
         assertArrayEquals(new float[]{540,1200}, Geometry.mirror(640,360,1280,720,1080,2400), .01f);
+        assertArrayEquals(new float[]{0,896.25f}, Geometry.mirror(0, 0, 1280, 720, 1080, 2400), .01f);
         assertNull(Geometry.mirror(0, 0, 1280, 720, 0, 0));
         assertNull(Geometry.mirror(10, 10, 0, 0, 1080, 2400));
         assertNull(Geometry.mirror(Float.NaN, 10, 1280, 720, 1080, 2400));
+        assertNull(Geometry.mirror(1280, 360, 1280, 720, 1080, 2400));
         assertFalse(Geometry.fit(0, 2400, 1280, 720).map(1, 1, new float[2]));
         assertEquals(1919, Geometry.scaled(10000, 1920, true), 0);
         assertEquals(959.5, Geometry.scaled(5000, 1920, true), .01);
         assertEquals(816, Geometry.split(1280,720,60));
         assertEquals(700, Geometry.split(1280,720,50));
+    }
+
+    @Test public void mirrorCaptureKeepsPhoneAspectWithinEncodeLimit() {
+        assertArrayEquals(new int[]{864, 1920}, Geometry.captureSize(1080, 2400, 1920));
+        assertArrayEquals(new int[]{1920, 864}, Geometry.captureSize(2400, 1080, 1920));
+        assertArrayEquals(new int[]{720, 1600}, Geometry.captureSize(720, 1600, 1920));
+        assertArrayEquals(new int[]{0, 0}, Geometry.captureSize(0, 2400, 1920));
+        assertArrayEquals(new int[]{0, 0}, Geometry.captureSize(1080, 2400, 0));
+    }
+
+    @Test public void landscapePhoneCoverFillsCarFrame() {
+        Geometry.Cover cover = Geometry.cover(2400, 1080, 1280, 720);
+        assertEquals(2f / 3f, cover.scale, .0001f);
+        assertEquals(-160f, cover.offsetX, .01f);
+        assertEquals(0f, cover.offsetY, .01f);
+        float[] point = new float[2];
+        assertTrue(cover.map(640, 360, point));
+        assertEquals(1200f, point[0], .01f);
+        assertEquals(540f, point[1], .01f);
+        assertTrue(cover.map(0, 0, point));
+        assertEquals(240f, point[0], .01f);
+        assertEquals(0f, point[1], .01f);
+        assertTrue(cover.map(1279, 719, point));
+        assertEquals(2158.5f, point[0], .01f);
+        assertEquals(1078.5f, point[1], .01f);
     }
 
     @Test public void fitPreservesAspectRatioAndCentersLetterbox() {

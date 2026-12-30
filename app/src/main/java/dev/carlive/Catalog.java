@@ -13,7 +13,6 @@ import java.util.List;
 
 final class Catalog {
     private static volatile Catalog cached;
-    private static volatile Context cachedContext;
     static final String LEFT = "left", RIGHT = "right";
     static final String RATIO = "ratio", DENSITY = "dpi", NORMALIZED = "normalized";
     static final String PCM = "pcm", MIRROR = "mirror", ALT_KEYS = "alt_keys";
@@ -25,6 +24,15 @@ final class Catalog {
 
     Catalog(Context context) {
         prefs = context.getSharedPreferences("dashboard", Context.MODE_PRIVATE);
+        load(context);
+    }
+
+    void reload(Context context) {
+        items.clear();
+        load(context);
+    }
+
+    private void load(Context context) {
         PackageManager manager = context.getPackageManager();
         Intent intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
         List<ResolveInfo> apps = manager.queryIntentActivities(intent, 0);
@@ -39,12 +47,9 @@ final class Catalog {
     static Catalog shared(Context context) {
         Context app = context.getApplicationContext();
         Catalog current = cached;
-        if (current != null && cachedContext == app) return current;
+        if (current != null) return current;
         synchronized (Catalog.class) {
-            if (cached == null || cachedContext != app) {
-                cached = new Catalog(app);
-                cachedContext = app;
-            }
+            if (cached == null) cached = new Catalog(app);
             return cached;
         }
     }

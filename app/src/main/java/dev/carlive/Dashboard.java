@@ -3,6 +3,7 @@ package dev.carlive;
 import static dev.carlive.Palette.*;
 
 import android.content.Context;
+import android.graphics.Rect;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
@@ -10,15 +11,20 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Shader;
+import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.text.TextPaint;
 import android.text.TextUtils;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
-import android.view.SurfaceHolder;
-import android.view.SurfaceView;
+import android.view.Surface;
+import android.view.TextureView;
 import android.view.ViewConfiguration;
+import android.view.View;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityNodeProvider;
 import android.widget.FrameLayout;
 
 import java.time.LocalDateTime;
@@ -71,7 +77,73 @@ final class Dashboard extends FrameLayout {
     };
     private Hit pressed;
     private float unit;
-    private record Hit(RectF area, Runnable action) {}
+    private record Hit(RectF area, String label, Runnable action) {}
+    private int accessibilityFocusedId = AccessibilityNodeProvider.HOST_VIEW_ID;
+    private final AccessibilityNodeProvider accessibility = new AccessibilityNodeProvider() {
+        @Override public AccessibilityNodeInfo createAccessibilityNodeInfo(int virtualViewId) {
+            if (virtualViewId == AccessibilityNodeProvider.HOST_VIEW_ID) {
+                AccessibilityNodeInfo node = AccessibilityNodeInfo.obtain(Dashboard.this);
+                onInitializeAccessibilityNodeInfo(node);
+                for (int index = 0; index < allHits().size(); index++) {
+                    node.addChild(Dashboard.this, index + 1);
+                }
+                return node;
+            }
+            Hit hit = hitForId(virtualViewId);
+            if (hit == null) return null;
+            AccessibilityNodeInfo node = AccessibilityNodeInfo.obtain();
+            node.setPackageName(getContext().getPackageName());
+            node.setClassName("android.widget.Button");
+            node.setSource(Dashboard.this, virtualViewId);
+            node.setParent(Dashboard.this);
+            node.setText(hit.label());
+            node.setContentDescription(hit.label());
+            node.setBoundsInParent(toRect(hit.area()));
+            node.setVisibleToUser(true);
+            node.setEnabled(isEnabled());
+            node.setFocusable(true);
+            node.setClickable(true);
+            node.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
+            node.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS);
+            node.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS);
+            node.setAccessibilityFocused(accessibilityFocusedId == virtualViewId);
+            return node;
+        }
+
+        @Override public boolean performAction(int virtualViewId, int action, android.os.Bundle arguments) {
+            if (virtualViewId == AccessibilityNodeProvider.HOST_VIEW_ID) {
+                return Dashboard.this.performAccessibilityAction(action, arguments);
+            }
+            Hit hit = hitForId(virtualViewId);
+            if (hit == null) return false;
+            if (action == AccessibilityNodeInfo.ACTION_CLICK) {
+                hit.action().run();
+                sendVirtualAccessibilityEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_CLICKED);
+                return true;
+            }
+            if (action == AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS) {
+                accessibilityFocusedId = virtualViewId;
+                sendVirtualAccessibilityEvent(virtualViewId,
+                        AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED);
+                return true;
+            }
+            if (action == AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS
+                    && accessibilityFocusedId == virtualViewId) {
+                accessibilityFocusedId = AccessibilityNodeProvider.HOST_VIEW_ID;
+                sendVirtualAccessibilityEvent(virtualViewId,
+                        AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
+                return true;
+            }
+            return false;
+        }
+    };
+
+    private void sendVirtualAccessibilityEvent(int virtualViewId, int eventType) {
+        AccessibilityEvent event = AccessibilityEvent.obtain(eventType);
+        event.setPackageName(getContext().getPackageName());
+        event.setSource(this, virtualViewId);
+        sendAccessibilityEventUnchecked(event);
+    }
 
     public Dashboard(Context context) {
         this(context, Catalog.shared(context), null, null);
@@ -85,6 +157,9 @@ final class Dashboard extends FrameLayout {
         touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
         setWillNotDraw(false);
         setBackgroundColor(BASE);
+        setFocusable(true);
+        setFocusableInTouchMode(true);
+        setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         setMotionEventSplittingEnabled(false);
         if (panels != null) {
             for (int slot = 0; slot < 2; slot++) {
@@ -93,6 +168,95 @@ final class Dashboard extends FrameLayout {
                 addView(slots[slot]);
             }
         }
+    }
+
+    private ArrayList<Hit> allHits() {
+        ArrayList<Hit> result = new ArrayList<>(hits.size() + controlHits.size());
+        result.addAll(hits);
+        result.addAll(controlHits);
+        return result;
+    }
+
+    private Hit hitForId(int virtualViewId) {
+        if (virtualViewId <= AccessibilityNodeProvider.HOST_VIEW_ID) return null;
+        ArrayList<Hit> all = allHits();
+        int index = virtualViewId - 1;
+        return index < all.size() ? all.get(index) : null;
+    }
+
+    private Rect toRect(RectF area) {
+        return new Rect(Math.round(area.left), Math.round(area.top),
+                Math.round(area.right), Math.round(area.bottom));
+    }
+
+    @Override public boolean performAccessibilityAction(int action, android.os.Bundle arguments) {
+        if (action == AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS) {
+            requestFocus();
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED);
+            return true;
+        }
+        if (action == AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS) {
+            clearFocus();
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
+            return true;
+        }
+        return super.performAccessibilityAction(action, arguments);
+    }
+
+    private boolean moveAccessibilityFocus(int keyCode) {
+        ArrayList<Hit> all = allHits();
+        if (all.isEmpty()) return false;
+        int currentIndex = accessibilityFocusedId > AccessibilityNodeProvider.HOST_VIEW_ID
+                ? accessibilityFocusedId - 1 : -1;
+        RectF origin = currentIndex >= 0 && currentIndex < all.size()
+                ? all.get(currentIndex).area() : null;
+        if (origin == null) {
+            accessibilityFocusedId = 1;
+            invalidate();
+            sendVirtualAccessibilityEvent(accessibilityFocusedId,
+                    AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED);
+            return true;
+        }
+        float originX = origin.centerX();
+        float originY = origin.centerY();
+        Hit nearest = null;
+        float nearestScore = Float.MAX_VALUE;
+        for (int index = 0; index < all.size(); index++) {
+            if (index == currentIndex) continue;
+            RectF area = all.get(index).area();
+            float deltaX = area.centerX() - originX;
+            float deltaY = area.centerY() - originY;
+            boolean direction = switch (keyCode) {
+                case KeyEvent.KEYCODE_DPAD_LEFT -> deltaX < 0 && Math.abs(deltaX) >= Math.abs(deltaY) * .5f;
+                case KeyEvent.KEYCODE_DPAD_RIGHT -> deltaX > 0 && Math.abs(deltaX) >= Math.abs(deltaY) * .5f;
+                case KeyEvent.KEYCODE_DPAD_UP -> deltaY < 0 && Math.abs(deltaY) >= Math.abs(deltaX) * .5f;
+                case KeyEvent.KEYCODE_DPAD_DOWN -> deltaY > 0 && Math.abs(deltaY) >= Math.abs(deltaX) * .5f;
+                default -> false;
+            };
+            if (!direction) continue;
+            float score = deltaX * deltaX + deltaY * deltaY;
+            if (score < nearestScore) {
+                nearestScore = score;
+                nearest = all.get(index);
+            }
+        }
+        if (nearest == null) return false;
+        accessibilityFocusedId = all.indexOf(nearest) + 1;
+        invalidate();
+        sendVirtualAccessibilityEvent(accessibilityFocusedId,
+                AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED);
+        return true;
+    }
+
+    @Override public AccessibilityNodeProvider getAccessibilityNodeProvider() {
+        return accessibility;
+    }
+
+    @Override public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
+        super.onInitializeAccessibilityNodeInfo(info);
+        info.setClassName("android.widget.FrameLayout");
+        info.setContentDescription("行屏车载桌面");
+        info.setFocusable(true);
     }
 
     @Override protected void onAttachedToWindow() {
@@ -188,7 +352,7 @@ final class Dashboard extends FrameLayout {
 
     private boolean available() {
         if (panels != null && panels.ready()) return true;
-        notice("请在手机上授权 Shizuku，开启独立应用");
+        notice("请先在手机上启动内置副屏服务");
         if (panels != null) panels.connect();
         return false;
     }
@@ -203,7 +367,7 @@ final class Dashboard extends FrameLayout {
         split = false;
         slots[slot].choose(entry.component(), null);
         mode = WORK;
-        hideControlsNow();
+        revealControls();
         showMode();
         attachVisible();
     }
@@ -238,8 +402,10 @@ final class Dashboard extends FrameLayout {
         if (splitChosen[0] && splitChosen[1]) {
             mode = WORK;
             split = true;
+            revealControls();
+        } else {
+            hideControlsNow();
         }
-        hideControlsNow();
         showMode();
         attachVisible();
     }
@@ -253,6 +419,7 @@ final class Dashboard extends FrameLayout {
         }
         slots[active].choose(null, task);
         mode = WORK;
+        revealControls();
         showMode();
         attachVisible();
     }
@@ -287,6 +454,7 @@ final class Dashboard extends FrameLayout {
             for (Window slot : slots) {
                 boolean visible = mode == WORK && (split || slot.slot == active)
                         || mode == PICKER && splitChosen[slot.slot];
+                if (!visible && slot.getVisibility() == VISIBLE) panels.detach(slot.slot);
                 slot.setVisibility(visible ? VISIBLE : GONE);
             }
         }
@@ -314,10 +482,11 @@ final class Dashboard extends FrameLayout {
         }
     }
 
-    private final class Window extends SurfaceView implements SurfaceHolder.Callback {
+    private final class Window extends TextureView implements TextureView.SurfaceTextureListener {
         final int slot;
         String pendingApp, task;
         private long attachRequest;
+        private Surface output;
         private final Runnable retry = () -> {
             if (isShown()) attach();
         };
@@ -325,7 +494,7 @@ final class Dashboard extends FrameLayout {
         Window(Context context, int slot) {
             super(context);
             this.slot = slot;
-            getHolder().addCallback(this);
+            setSurfaceTextureListener(this);
         }
 
         void choose(String component, String move) {
@@ -338,10 +507,11 @@ final class Dashboard extends FrameLayout {
 
         void attach() {
             removeCallbacks(retry);
-            if (!getHolder().getSurface().isValid() || getWidth() < 120 || getHeight() < 120) return;
+            Surface surface = output;
+            if (surface == null || !surface.isValid() || getWidth() < 120 || getHeight() < 120) return;
             final long request = ++attachRequest;
             final String app = pendingApp, pendingTask = task;
-            boolean queued = panels.attach(slot, getHolder().getSurface(), getWidth(), getHeight(), catalog.dpi(),
+            boolean queued = panels.attach(slot, surface, getWidth(), getHeight(), catalog.dpi(),
                     app, pendingTask, attached -> {
                         post(() -> {
                             if (request != attachRequest) return;
@@ -368,13 +538,28 @@ final class Dashboard extends FrameLayout {
             super.onDetachedFromWindow();
         }
 
-        @Override public void surfaceCreated(SurfaceHolder holder) { }
-        @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) { attach(); }
-        @Override public void surfaceDestroyed(SurfaceHolder holder) {
+        @Override public void onSurfaceTextureAvailable(SurfaceTexture texture, int width, int height) {
+            Surface previous = output;
+            output = new Surface(texture);
+            if (previous != null) previous.release();
+            attach();
+        }
+
+        @Override public void onSurfaceTextureSizeChanged(SurfaceTexture texture, int width, int height) {
+            attach();
+        }
+
+        @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture texture) {
             attachRequest++;
             removeCallbacks(retry);
             panels.detach(slot);
+            Surface previous = output;
+            output = null;
+            if (previous != null) previous.release();
+            return true;
         }
+
+        @Override public void onSurfaceTextureUpdated(SurfaceTexture texture) { }
 
         @Override public boolean onTouchEvent(MotionEvent event) {
             active = slot;
@@ -436,7 +621,7 @@ final class Dashboard extends FrameLayout {
         paint.setColor(Color.argb(selected ? 180 : 82, 255, 255, 255));
         canvas.drawRoundRect(area, unit * .85f, unit * .85f, paint);
         label(canvas, title, area.centerX(), area.centerY(), unit * 1.55f, selected ? DARK : INK, area.width() * .9f);
-        controlHits.add(new Hit(new RectF(area), action));
+        controlHits.add(new Hit(new RectF(area), title, action));
     }
 
     private void drawGlassControls(Canvas canvas) {
@@ -451,7 +636,7 @@ final class Dashboard extends FrameLayout {
             canvas.drawRoundRect(controlHandle.left + unit * .55f, controlHandle.top + unit * 1.3f,
                     controlHandle.right - unit * .55f, controlHandle.bottom - unit * 1.3f,
                     unit * .35f, unit * .35f, paint);
-            controlHits.add(new Hit(new RectF(controlHandle), this::revealControls));
+            controlHits.add(new Hit(new RectF(controlHandle), "打开控制面板", this::revealControls));
             return;
         }
         float panelWidth = Math.max(unit * 8.8f, Geometry.rail(getWidth(), getHeight()) * .92f);
@@ -510,7 +695,7 @@ final class Dashboard extends FrameLayout {
                     index == 2 ? DARK : MUTED, area.width() - pad);
             label(canvas, index == 2 ? "并排打开" : catalog.title(index), area.centerX(), area.top + area.height() * .67f,
                     unit * 2.35f, index == 2 ? DARK : INK, area.width() - pad);
-            hits.add(new Hit(area, () -> { if (slot == 2) scene(); else shortcut(slot); }));
+            hits.add(new Hit(area, captions[index], () -> { if (slot == 2) scene(); else shortcut(slot); }));
         }
     }
 
@@ -644,7 +829,7 @@ final class Dashboard extends FrameLayout {
                 if (visibleRight - visibleLeft < unit) continue;
                 final int slot = pickSlot;
                 final Catalog.Entry choice = item;
-                hits.add(new Hit(new RectF(visibleLeft, top, visibleRight, top + rowHeight), () -> {
+                hits.add(new Hit(new RectF(visibleLeft, top, visibleRight, top + rowHeight), item.label(), () -> {
                     if (slot < 0) {
                         catalog.select(active, choice);
                         shortcut(active);
@@ -724,6 +909,25 @@ final class Dashboard extends FrameLayout {
         boolean handled = super.dispatchTouchEvent(event);
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) controlsTouch = false;
         return handled;
+    }
+
+    @Override public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            back();
+            return true;
+        }
+        if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+            Hit focused = hitForId(accessibilityFocusedId);
+            if (focused != null) {
+                focused.action().run();
+                return true;
+            }
+        }
+        if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+                || keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+            return moveAccessibilityFocus(keyCode);
+        }
+        return super.onKeyDown(keyCode, event);
     }
 
     @Override public boolean onTouchEvent(MotionEvent event) {

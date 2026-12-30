@@ -164,9 +164,14 @@ final class Cable implements Closeable {
     }
 
     boolean send(Wire.Packet packet) {
-        if (packet == null || closed || (accessory == null && clients.get(packet.channel()) == null)) return false;
+        int channel = packet == null ? -1 : packet.channel();
+        if (channel < Wire.CMD || channel > Wire.TOUCH) {
+            sendFailures.incrementAndGet();
+            return false;
+        }
+        if (closed || (accessory == null && clients.get(channel) == null)) return false;
         if (!packet.fits(accessory != null)) {
-            if (packet.channel() == Wire.VIDEO) {
+            if (channel == Wire.VIDEO) {
                 droppedVideo.incrementAndGet();
                 videoLost.set(true);
             } else {
@@ -174,14 +179,14 @@ final class Cable implements Closeable {
             }
             return false;
         }
-        if (packet.channel() == Wire.VIDEO && (out.remainingCapacity() < 6 || !packet.fits(accessory != null))) {
+        if (channel == Wire.VIDEO && (out.remainingCapacity() < 6 || !packet.fits(accessory != null))) {
             droppedVideo.incrementAndGet();
             videoLost.set(true);
             return false;
         }
         if (out.offer(new Pending(generation.get(), packet))) return true;
         sendFailures.incrementAndGet();
-        if (packet.channel() == Wire.CMD) reset(generation.get(), "车机接收超时");
+        if (channel == Wire.CMD) reset(generation.get(), "车机接收超时");
         return false;
     }
 

@@ -30,13 +30,25 @@
             <meta-data android:name="android.hardware.usb.action.USB_ACCESSORY_ATTACHED"
                 android:resource="@xml/accessories" />
         </activity>
+        <activity android:name=".WirelessStartActivity" android:exported="false"
+            android:label="无线启动副屏服务" android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize" />
         <provider android:name="rikka.shizuku.ShizukuProvider"
             android:authorities="${applicationId}.shizuku" android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+        <provider android:name=".EmbeddedBridgeProvider"
+            android:authorities="${applicationId}.embedded" android:exported="true"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
         <service android:name=".DriveService" android:exported="false"
             android:foregroundServiceType="specialUse|mediaProjection">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="User-started independent dashboard on a wired CarLife display over local ADB or USB accessory, with a persistent stop control" />
+        </service>
+        <service android:name=".WirelessPairingService" android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-initiated local wireless debugging pairing and starting the embedded panel service without leaving the system pairing dialog" />
         </service>
         <service android:name=".TransferTile" android:exported="true"
             android:label="移到车机" android:icon="@drawable/transfer"
