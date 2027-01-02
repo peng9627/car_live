@@ -129,8 +129,7 @@ final class CarSession {
             case 0x18007 -> videoInit(data);
             case 0x18009 -> videoStart();
             case 0x1800a -> {
-                running = false;
-                stopAudio();
+                pauseVideo();
                 host.status("车机已暂停");
             }
             case 0x1800b -> {
@@ -190,6 +189,7 @@ final class CarSession {
             channelChecked = true;
             channelAdmitted = CarCrypto.legalChannel(channel);
             send(0x1004b, new Proto().number(1, channelAdmitted ? 1 : 0).bytes());
+            if (!channelAdmitted) clearVideoMode();
             host.status(channelAdmitted ? "通道已准入 · 等待功能配置" : "车机通道未准入");
         }
         if (!initialRequestsSent) {
@@ -303,11 +303,22 @@ final class CarSession {
         }
     }
 
+    private void pauseVideo() {
+        running = false;
+        delayedVideoStart = false;
+        stopAudio();
+    }
+
+    private void clearVideoMode() {
+        pauseVideo();
+        configured = false;
+        delayedVideoInit = false;
+        delayedFrameRate = false;
+    }
+
     private void videoInit(byte[] data) throws IOException {
         ensureChannelAllowed();
-        stopAudio();
-        running = false;
-        configured = false;
+        clearVideoMode();
         int[] mode = Proto.fields(data);
         width = mode[1];
         height = mode[2];

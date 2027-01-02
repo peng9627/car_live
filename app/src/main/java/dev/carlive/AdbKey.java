@@ -1,8 +1,8 @@
 package dev.carlive;
 
-import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Build;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
@@ -48,7 +48,6 @@ import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509ExtendedKeyManager;
-import javax.net.ssl.X509ExtendedTrustManager;
 
 final class AdbKey {
     private static final String PREFS = "wireless_adb";
@@ -71,7 +70,6 @@ final class AdbKey {
     private final RSAPublicKey publicKey;
     private final X509Certificate certificate;
     private volatile byte[] adbPublicKey;
-    private volatile SSLContext sslContext;
 
     AdbKey(Context context) {
         preferences = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -125,25 +123,22 @@ final class AdbKey {
         if (!"127.0.0.1".equals(host)) {
             throw new GeneralSecurityException("ADB 连接只允许本机回环地址");
         }
-        SSLSocket tls = (SSLSocket) sslContext().getSocketFactory()
-                .createSocket(socket, host, port, true);
-        tls.setEnabledProtocols(new String[]{"TLSv1.3"});
-        tls.setSoTimeout(15_000);
-        tls.startHandshake();
-        return tls;
-    }
-
-    private SSLContext sslContext() throws Exception {
-        SSLContext cached = sslContext;
-        if (cached != null) return cached;
-        synchronized (this) {
-            cached = sslContext;
-            if (cached != null) return cached;
-            SSLContext context = SSLContext.getInstance("TLSv1.3");
-            context.init(new KeyManager[]{new ClientKeyManager()},
-                    new TrustManager[]{new LocalTrustManager()}, new SecureRandom());
-            sslContext = context;
-            return context;
+        LocalAdbTrust trust = new LocalAdbTrust(socket, port);
+        // Android 11 只给这个连接指定 Conscrypt，不改变应用或系统默认 TLS 提供程序。
+        SSLContext context = Build.VERSION.SDK_INT >= 31
+                ? SSLContext.getInstance("TLSv1.3")
+                : SSLContext.getInstance("TLSv1.3", org.conscrypt.Conscrypt.newProvider());
+        context.init(new KeyManager[]{new ClientKeyManager()},
+                new TrustManager[]{trust}, new SecureRandom());
+        SSLSocket tls = (SSLSocket) context.getSocketFactory().createSocket(socket, host, port, true);
+        try {
+            tls.setEnabledProtocols(new String[]{"TLSv1.3"});
+            tls.setSoTimeout(15_000);
+            tls.startHandshake();
+            return tls;
+        } catch (Exception failure) {
+            try { tls.close(); } catch (Exception ignored) { }
+            throw failure;
         }
     }
 
@@ -241,8 +236,8 @@ final class AdbKey {
         if (value != null) java.util.Arrays.fill(value, (byte) 0);
     }
 
-    private static X509Certificate createCertificate(RSAPrivateKey privateKey,
-                                                       RSAPublicKey publicKey) throws Exception {
+    static X509Certificate createCertificate(RSAPrivateKey privateKey,
+                                             RSAPublicKey publicKey) throws Exception {
         X500Name name = new X500Name("CN=00");
         X509v3CertificateBuilder builder = new X509v3CertificateBuilder(
                 name, BigInteger.ONE, new Date(0), new Date(2461449600L * 1000L),
@@ -344,29 +339,6 @@ final class AdbKey {
 
         @Override public PrivateKey getPrivateKey(String alias) {
             return ALIAS.equals(alias) ? privateKey : null;
-        }
-    }
-
-    @SuppressLint("TrustAllX509TrustManager")
-    private static final class LocalTrustManager extends X509ExtendedTrustManager {
-        @Override public void checkClientTrusted(X509Certificate[] chain, String authType,
-                                                  Socket socket) { }
-
-        @Override public void checkClientTrusted(X509Certificate[] chain, String authType,
-                                                  SSLEngine engine) { }
-
-        @Override public void checkClientTrusted(X509Certificate[] chain, String authType) { }
-
-        @Override public void checkServerTrusted(X509Certificate[] chain, String authType,
-                                                  Socket socket) { }
-
-        @Override public void checkServerTrusted(X509Certificate[] chain, String authType,
-                                                  SSLEngine engine) { }
-
-        @Override public void checkServerTrusted(X509Certificate[] chain, String authType) { }
-
-        @Override public X509Certificate[] getAcceptedIssuers() {
-            return new X509Certificate[0];
         }
     }
 }

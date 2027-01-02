@@ -19,9 +19,11 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 
 final class MirrorScaler implements SurfaceTexture.OnFrameAvailableListener, AutoCloseable {
     interface ErrorListener {
@@ -91,30 +93,36 @@ final class MirrorScaler implements SurfaceTexture.OnFrameAvailableListener, Aut
         worker = new HandlerThread("CarLive-mirror");
         worker.start();
         handler = new Handler(worker.getLooper());
-        CountDownLatch ready = new CountDownLatch(1);
-        AtomicReference<Throwable> failure = new AtomicReference<>();
-        handler.post(() -> {
-            try {
-                setup(output);
-            } catch (Throwable problem) {
-                failure.set(problem);
-                cleanup();
-            } finally {
-                ready.countDown();
-            }
+        FutureTask<Void> setup = new FutureTask<>(() -> {
+            setup(output);
+            return null;
         });
+        handler.post(setup);
+        awaitSetup(setup, 3_000, () -> {
+            // 构造失败时调用方拿不到实例。让 EGL 线程完成清理，避免主线程再次等待。
+            closed.set(true);
+            handler.post(this::cleanup);
+            worker.quitSafely();
+        });
+    }
+
+    static void awaitSetup(FutureTask<Void> setup, long timeoutMs, Runnable abort) throws IOException {
+        boolean ready = false;
         try {
-            if (!ready.await(3, TimeUnit.SECONDS)) {
-                throw new IOException("镜像缩放初始化超时");
-            }
+            setup.get(timeoutMs, TimeUnit.MILLISECONDS);
+            ready = true;
+        } catch (TimeoutException timeout) {
+            throw new IOException("镜像缩放初始化超时", timeout);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            close();
             throw new IOException("镜像缩放初始化被中断", interrupted);
-        }
-        if (failure.get() != null) {
-            close();
-            throw new IOException("镜像缩放初始化失败", failure.get());
+        } catch (ExecutionException failure) {
+            throw new IOException("镜像缩放初始化失败", failure.getCause());
+        } finally {
+            if (!ready) {
+                setup.cancel(false);
+                abort.run();
+            }
         }
     }
 
@@ -305,10 +313,6 @@ final class MirrorScaler implements SurfaceTexture.OnFrameAvailableListener, Aut
             texture.release();
             texture = null;
         }
-        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
-            EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE,
-                    EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
-        }
         if (program != 0) {
             GLES20.glDeleteProgram(program);
             program = 0;
@@ -316,6 +320,10 @@ final class MirrorScaler implements SurfaceTexture.OnFrameAvailableListener, Aut
         if (textureId != 0) {
             GLES20.glDeleteTextures(1, new int[]{textureId}, 0);
             textureId = 0;
+        }
+        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE,
+                    EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
         }
         if (eglSurface != EGL14.EGL_NO_SURFACE && eglDisplay != EGL14.EGL_NO_DISPLAY) {
             EGL14.eglDestroySurface(eglDisplay, eglSurface);

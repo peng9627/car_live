@@ -19,7 +19,8 @@ public final class TransferTile extends TileService {
 
     private DriveService desktop() {
         DriveService service = DriveService.current;
-        if (service == null || service.board == null || !service.panels.ready()) return null;
+        if (service == null || service.board == null || service.panels == null
+                || !service.panels.ready()) return null;
         return service;
     }
 
@@ -51,11 +52,13 @@ public final class TransferTile extends TileService {
             Toast.makeText(this, "请解锁手机并开启独立副屏", Toast.LENGTH_SHORT).show();
             return;
         }
+        Dashboard board = service.board;
         service.panels.visibleTask(task -> main.post(() -> {
+            if (desktop() != service || service.board != board || isLocked()) return;
             if (task != null) {
                 for (Catalog.Entry entry : service.catalog.items) {
                     if (task.endsWith(":" + entry.pkg())) {
-                        service.board.move(task);
+                        board.move(task);
                         return;
                     }
                 }

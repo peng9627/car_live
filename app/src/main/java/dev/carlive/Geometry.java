@@ -66,9 +66,45 @@ final class Geometry {
         return Math.min(width / 6, Math.max(height / 6, width / 13));
     }
 
-    static int split(int width, int height, int ratio) {
-        int start = rail(width, height);
-        return start + (width - start) * ratio / 100;
+    static int split(int width, int ratio) {
+        // 控制栏悬浮于桌面，分屏和应用选择器都使用整幅画面。
+        return width * ratio / 100;
+    }
+
+    /** 保留已选页码，拖动中的像素偏移只对当前布局有效。 */
+    static final class Pager {
+        private int page, pages;
+        private float step, offset;
+
+        boolean layout(float width, int count) {
+            if (step == width && pages == count) return false;
+            step = width;
+            pages = count;
+            page = Math.min(page, pages - 1);
+            cancel();
+            return true;
+        }
+
+        void reset() {
+            page = 0;
+            cancel();
+        }
+
+        float offset() { return offset; }
+        void cancel() { offset = page * step; }
+
+        void drag(float dx) {
+            offset = Math.max(0f, Math.min((pages - 1) * step, page * step - dx));
+        }
+
+        void settle() {
+            if (step <= 0) return;
+            float delta = offset - page * step;
+            int next = Math.round(offset / step);
+            if (next == page && Math.abs(delta) > step * .18f) next += delta > 0 ? 1 : -1;
+            page = Math.max(0, Math.min(pages - 1, next));
+            cancel();
+        }
     }
 
     static float scaled(float value, int max, boolean normalized) {

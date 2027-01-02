@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<lint>
+    <!-- 1.87 的 org.bouncycastle.est.jcajce.JcaJceUtils 内置未使用的 EST 示例信任管理器。
+         行屏仅用 bcpkix 构造客户端证书，TLS 单独检查 LocalAdbTrust。升级版本时重新审查。 -->
+    <issue id="TrustAllX509TrustManager">
+        <ignore path="**/bcpkix-jdk18on-1.87.jar" />
+    </issue>
+</lint>

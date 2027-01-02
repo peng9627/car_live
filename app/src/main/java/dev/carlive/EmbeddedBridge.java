@@ -42,10 +42,6 @@ final class EmbeddedBridge {
             return true;
         }
 
-        synchronized (LOCK) {
-            if (currentBinder == binder) return true;
-        }
-
         IBinder.DeathRecipient death = () -> {
             synchronized (LOCK) {
                 if (currentBinder != binder) return;
@@ -55,16 +51,17 @@ final class EmbeddedBridge {
             }
             notifyChanged();
         };
-        try {
-            binder.linkToDeath(death, 0);
-        } catch (RemoteException dead) {
-            return false;
-        }
-
         IPanes previous;
         IBinder previousBinder;
         IBinder.DeathRecipient previousDeath;
         synchronized (LOCK) {
+            if (currentBinder == binder) return true;
+            // 在同一把锁下登记并发布，避免死亡通知先于赋值被忽略。
+            try {
+                binder.linkToDeath(death, 0);
+            } catch (RemoteException dead) {
+                return false;
+            }
             previous = current;
             previousBinder = currentBinder;
             previousDeath = currentDeath;
@@ -99,17 +96,6 @@ final class EmbeddedBridge {
         }
         if (binder == null || bridge == null || !binder.isBinderAlive()) return null;
         return bridge;
-    }
-
-    static IBinder binder() {
-        IBinder binder;
-        IPanes bridge;
-        synchronized (LOCK) {
-            binder = currentBinder;
-            bridge = current;
-        }
-        if (binder == null || bridge == null || !binder.isBinderAlive()) return null;
-        return binder;
     }
 
     static boolean available() {

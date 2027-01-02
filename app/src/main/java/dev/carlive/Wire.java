@@ -116,6 +116,16 @@ final class Wire {
             buffer.position(buffer.position() + length);
         }
 
+        // 未使用的整数字段可能是 64 位，标签、长度和已知数值仍按 32 位校验。
+        private static void skipVarint(ByteBuffer buffer) throws IOException {
+            for (int index = 0; index < 10 && buffer.hasRemaining(); index++) {
+                int part = buffer.get() & 255;
+                if (index == 9 && part > 1) throw new IOException("字段溢出");
+                if ((part & 128) == 0) return;
+            }
+            throw new IOException("字段被截断");
+        }
+
         static int[] fields(byte[] data) throws IOException {
             int[] fields = {-1, -1, -1, -1, -1, -1};
             ByteBuffer buffer = ByteBuffer.wrap(data);
@@ -124,8 +134,8 @@ final class Wire {
                 int field = tag >>> 3;
                 if (field == 0) throw new IOException("无效字段");
                 if ((tag & 7) == 0) {
-                    int value = next(buffer);
-                    if (field < fields.length) fields[field] = value;
+                    if (field < fields.length) fields[field] = next(buffer);
+                    else skipVarint(buffer);
                     continue;
                 }
                 switch (tag & 7) {
@@ -147,8 +157,8 @@ final class Wire {
                 if (field == 0) throw new IOException("无效字段");
                 switch (tag & 7) {
                     case 0 -> {
-                        int value = next(buffer);
-                        if (field == target) result = value;
+                        if (field == target) result = next(buffer);
+                        else skipVarint(buffer);
                     }
                     case 1 -> skip(buffer, 8);
                     case 2 -> skip(buffer, next(buffer));
@@ -172,7 +182,7 @@ final class Wire {
                 int field = tag >>> 3;
                 if (field == 0) throw new IOException("无效字段");
                 switch (tag & 7) {
-                    case 0 -> next(buffer);
+                    case 0 -> skipVarint(buffer);
                     case 1 -> skip(buffer, 8);
                     case 2 -> {
                         int length = next(buffer);
@@ -206,7 +216,7 @@ final class Wire {
                 int field = tag >>> 3;
                 if (field == 0) throw new IOException("无效字段");
                 switch (tag & 7) {
-                    case 0 -> next(buffer);
+                    case 0 -> skipVarint(buffer);
                     case 1 -> skip(buffer, 8);
                     case 2 -> {
                         int length = next(buffer);

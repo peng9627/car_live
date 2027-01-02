@@ -9,15 +9,15 @@ import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
-import android.content.BroadcastReceiver;
-import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Insets;
 import android.graphics.Matrix;
 import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.hardware.usb.UsbAccessory;
 import android.hardware.usb.UsbManager;
 import android.media.projection.MediaProjectionConfig;
@@ -70,13 +70,11 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private boolean started;
     private boolean collapsed;
     private boolean waitingForUsb;
-    private boolean packageReceiverRegistered;
     private int lastWidth, lastHeight;
-    private final BroadcastReceiver packageReceiver = new BroadcastReceiver() {
-        @Override public void onReceive(Context context, Intent intent) {
-            catalog.reload(MainActivity.this);
-            reload();
-        }
+    private AlertDialog appPicker;
+    private final Runnable catalogChanged = () -> {
+        if (artwork.isShown()) artwork.invalidate();
+        if (appPicker != null && appPicker.isShowing()) appPicker.getListView().invalidateViews();
     };
     private final Runnable update = new Runnable() {
         @Override public void run() {
@@ -313,7 +311,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             flip(Catalog.PCM);
         });
         place(page, audio, 12, 48);
-        place(page, text("系统输出可配合车载蓝牙。USB PCM 模式会暂时静音手机媒体输出并在停止投屏后恢复原音量；部分应用仍可能禁止采集。", LABEL, MUTED, false), 9, 0);
+        place(page, text("系统输出可配合车载蓝牙。USB PCM 开始发送时会暂时静音手机媒体，暂停、断线或停止投屏后恢复。部分应用可能禁止采集。", LABEL, MUTED, false), 9, 0);
         LinearLayout options = row(page, 12);
         density = action("", () -> {
             int dpi = catalog.dpi();
@@ -347,6 +345,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
 
     private void reload() {
         if (attached != null && attached.board != null) attached.board.refresh();
+        artwork.invalidate();
         refresh();
     }
 
@@ -373,11 +372,14 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
 
     private void choose(int slot) {
         List<Catalog.Entry> entries = catalog.items;
-        if (entries.isEmpty()) { toast("没有可启动的应用"); return; }
+        if (entries.isEmpty()) { toast(catalog.loading() ? "正在加载应用…" : "没有可启动的应用"); return; }
         ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1) {
             @Override public View getView(int position, View reused, ViewGroup parent) {
                 TextView view = (TextView) super.getView(position, reused, parent);
-                android.graphics.drawable.Drawable icon = entries.get(position).icon();
+                // 每次绑定都覆盖旧图标，复用行不会收到上一个应用的异步结果。
+                BitmapDrawable cached = catalog.icon(entries.get(position));
+                Drawable icon = cached == null ? new ColorDrawable(PANEL)
+                        : new BitmapDrawable(getResources(), cached.getBitmap());
                 icon.setBounds(0, 0, dp(32), dp(32));
                 view.setCompoundDrawablesRelative(icon, null, null, null);
                 view.setCompoundDrawablePadding(dp(14));
@@ -385,10 +387,17 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             }
         };
         for (Catalog.Entry item : entries) adapter.add(item.label());
-        new AlertDialog.Builder(this).setTitle(slot == 0 ? "选择左屏应用" : "选择右屏应用")
+        appPicker = new AlertDialog.Builder(this).setTitle(slot == 0 ? "选择左屏应用" : "选择右屏应用")
                 .setAdapter(adapter, (dialog, index) -> {
-                    catalog.select(slot, entries.get(index));
+                    Catalog.Entry selected = entries.get(index);
+                    if (!catalog.items.contains(selected)) {
+                        toast("应用已变化，请重新选择");
+                        return;
+                    }
+                    catalog.select(slot, selected);
                     reload();
+                }).setOnDismissListener(dialog -> {
+                    if (dialog == appPicker) appPicker = null;
                 }).show();
     }
 
@@ -421,6 +430,10 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     };
 
     private void grant() {
+        if (PanelConnection.embeddedOutdated()) {
+            startActivity(new Intent(this, WirelessStartActivity.class));
+            return;
+        }
         if (attached != null && attached.panels != null) attached.panels.connect();
         if (attached != null && attached.panels != null && attached.panels.ready()) {
             refresh();
@@ -571,12 +584,12 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         if (ready) service.panels.refreshDiagnostics();
         String source = ready && service.panels.embedded() ? "内置副屏服务已连接 · " : "Shizuku 副屏服务已连接 · ";
         accessInfo.setText(ready ? source + service.panels.diagnostics() :
-                outdated ? "内置副屏服务版本较旧 · 请点「启动副屏服务」重新启动" :
+                outdated ? "内置副屏服务版本较旧 · 请点「重新启动副屏服务」" :
                 embedded ? "内置副屏服务已就绪 · 开启投屏后连接副屏" :
                 authorized ? "已获 Shizuku 授权 · 开启投屏后连接副屏" :
                 "第三方应用分屏和任务迁移需要先在手机内启动副屏服务");
-        permission.setVisibility(embedded || authorized ? View.GONE : View.VISIBLE);
-        permission.setText("启动副屏服务");
+        permission.setVisibility(!outdated && (embedded || authorized) ? View.GONE : View.VISIBLE);
+        permission.setText(outdated ? "重新启动副屏服务" : "启动副屏服务");
         left.setText(getString(R.string.left_slot, catalog.title(0)));
         right.setText(getString(R.string.right_slot, catalog.title(1)));
         ratio.setText(catalog.ratio() == 60 ? "比例 6:4" : "比例 5:5");
@@ -589,17 +602,9 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     @Override protected void onStart() {
         super.onStart();
         started = true;
-        if (!packageReceiverRegistered) {
-            IntentFilter filter = new IntentFilter();
-            filter.addAction(Intent.ACTION_PACKAGE_ADDED);
-            filter.addAction(Intent.ACTION_PACKAGE_REMOVED);
-            filter.addAction(Intent.ACTION_PACKAGE_CHANGED);
-            filter.addAction(Intent.ACTION_PACKAGE_REPLACED);
-            filter.addDataScheme("package");
-            if (Build.VERSION.SDK_INT >= 33) registerReceiver(packageReceiver, filter, RECEIVER_NOT_EXPORTED);
-            else registerReceiver(packageReceiver, filter);
-            packageReceiverRegistered = true;
-        }
+        catalog.observe(catalogChanged);
+        catalog.refresh();
+        if (appPicker != null && appPicker.isShowing()) appPicker.getListView().invalidateViews();
         main.post(update);
         if (attached != null && !collapsed && surface != null) attached.preview(surface);
     }
@@ -607,15 +612,13 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     @Override protected void onStop() {
         started = false;
         main.removeCallbacks(update);
-        if (packageReceiverRegistered) {
-            unregisterReceiver(packageReceiver);
-            packageReceiverRegistered = false;
-        }
+        catalog.unobserve(catalogChanged);
         if (attached != null) attached.preview(null);
         super.onStop();
     }
 
     @Override protected void onDestroy() {
+        if (appPicker != null) appPicker.dismiss();
         Shizuku.removeRequestPermissionResultListener(granted);
         main.removeCallbacksAndMessages(null);
         super.onDestroy();

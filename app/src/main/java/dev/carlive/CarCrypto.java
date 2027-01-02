@@ -1,5 +1,7 @@
 package dev.carlive;
 
+import android.annotation.SuppressLint;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
@@ -150,6 +152,8 @@ final class CarCrypto {
             Arrays.fill(key, (byte) 0);
         }
 
+        // 仅限原有 CarLife 4.1 的线上格式。改变分组模式会破坏车机互通，不能用于其他数据。
+        @SuppressLint("GetInstance")
         private byte[] crypt(byte[] data, int mode) throws IOException {
             try {
                 Cipher cipher = Cipher.getInstance("AES/ECB/NoPadding");

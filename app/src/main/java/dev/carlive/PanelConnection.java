@@ -4,16 +4,14 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.RemoteException;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -27,21 +25,12 @@ final class PanelConnection implements ServiceConnection {
     private final Shizuku.UserServiceArgs args;
     private final Consumer<String> message;
     private volatile Runnable onRemoteChanged;
-    private final ThreadPoolExecutor commands = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
-            new ArrayBlockingQueue<>(256), runnable -> {
-                Thread thread = new Thread(runnable, "CarLive-panels");
-                thread.setDaemon(true);
-                return thread;
-            }, new ThreadPoolExecutor.AbortPolicy());
-    private final ThreadPoolExecutor controls = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
-            new ArrayBlockingQueue<>(32), runnable -> {
-                Thread thread = new Thread(runnable, "CarLive-panel-controls");
-                thread.setDaemon(true);
-                return thread;
-            }, new ThreadPoolExecutor.DiscardOldestPolicy());
-    private final EmbeddedBridge.Listener embeddedListener = this::onEmbeddedChanged;
+    private final PanelCommands commands = new PanelCommands();
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final EmbeddedBridge.Listener embeddedListener = () -> main.post(this::onEmbeddedChanged);
     private volatile IPanes remote;
-    private volatile IBinder remoteBinder;
+    private IPanes desktopOwner;
+    private int desktopId = -1;
     private volatile boolean embeddedRemote;
     private volatile boolean requested;
     private volatile boolean closed;
@@ -54,7 +43,7 @@ final class PanelConnection implements ServiceConnection {
     PanelConnection(Context context, Consumer<String> message) {
         this.message = message;
         args = new Shizuku.UserServiceArgs(new ComponentName(context, PaneService.class))
-                .daemon(false).processNameSuffix("panels").version(10);
+                .daemon(false).processNameSuffix("panels").version(PaneService.SHIZUKU_VERSION);
         EmbeddedBridge.addListener(embeddedListener);
     }
 
@@ -92,9 +81,7 @@ final class PanelConnection implements ServiceConnection {
         if (closed) return;
         if (adoptEmbedded()) return;
         if (embeddedRemote) {
-            remote = null;
-            remoteBinder = null;
-            embeddedRemote = false;
+            disconnectEmbedded();
         }
         if (requested || !authorized()) return;
         long now = android.os.SystemClock.elapsedRealtime();
@@ -112,8 +99,7 @@ final class PanelConnection implements ServiceConnection {
 
     boolean ready() {
         IPanes bridge = remote;
-        IBinder binder = remoteBinder;
-        return bridge != null && binder != null && binder.isBinderAlive();
+        return bridge != null && bridge.asBinder().isBinderAlive();
     }
 
     boolean embedded() {
@@ -122,11 +108,9 @@ final class PanelConnection implements ServiceConnection {
 
     private boolean adoptEmbedded() {
         IPanes bridge = EmbeddedBridge.current();
-        IBinder binder = EmbeddedBridge.binder();
-        if (bridge == null || binder == null || !binder.isBinderAlive()) return false;
-        if (embeddedRemote && remote == bridge && remoteBinder == binder) return true;
+        if (bridge == null) return false;
+        if (embeddedRemote && remote == bridge) return true;
         remote = bridge;
-        remoteBinder = binder;
         embeddedRemote = true;
         failures = 0;
         retryAt = 0;
@@ -147,12 +131,16 @@ final class PanelConnection implements ServiceConnection {
         if (adoptEmbedded()) {
             message.accept("内置副屏服务已连接");
         } else if (embeddedRemote) {
-            remote = null;
-            remoteBinder = null;
-            embeddedRemote = false;
-            diagnostics.set("副屏服务未连接");
-            message.accept("内置副屏服务已断开，请在行屏中重新启动副屏服务");
+            disconnectEmbedded();
         }
+    }
+
+    private void disconnectEmbedded() {
+        remote = null;
+        embeddedRemote = false;
+        diagnostics.set("副屏服务未连接");
+        notifyRemoteChanged();
+        message.accept("内置副屏服务已断开，请在行屏中重新启动副屏服务");
     }
 
     void refreshDiagnostics() {
@@ -196,20 +184,16 @@ final class PanelConnection implements ServiceConnection {
                 } catch (RuntimeException ignored) { }
                 return;
             }
-            remote = null;
-            remoteBinder = null;
-            embeddedRemote = false;
+            disconnectEmbedded();
         }
         if (binder == null || !binder.isBinderAlive()) {
             remote = null;
-            remoteBinder = null;
             requested = false;
             retryAt = android.os.SystemClock.elapsedRealtime() + 1_000L;
             diagnostics.set("副屏服务不可用");
             return;
         }
         remote = IPanes.Stub.asInterface(binder);
-        remoteBinder = binder;
         embeddedRemote = false;
         failures = 0;
         retryAt = 0;
@@ -219,45 +203,26 @@ final class PanelConnection implements ServiceConnection {
     }
 
     @Override public void onServiceDisconnected(ComponentName name) {
-        if (closed) return;
-        if (embeddedRemote) {
-            requested = false;
-            return;
-        }
-        remote = null;
-        remoteBinder = null;
-        diagnostics.set("副屏服务未连接");
-        requested = false;
-        retryAt = android.os.SystemClock.elapsedRealtime() + 1_000L;
-        message.accept("双屏服务已断开，请检查 Shizuku");
+        disconnectShizuku(1_000L, "双屏服务已断开，请检查 Shizuku");
     }
 
     @Override public void onNullBinding(ComponentName name) {
-        if (closed) return;
-        if (embeddedRemote) {
-            requested = false;
-            return;
-        }
-        remote = null;
-        remoteBinder = null;
-        diagnostics.set("副屏服务未连接");
-        requested = false;
-        retryAt = android.os.SystemClock.elapsedRealtime() + 2_000L;
-        message.accept("副屏服务暂不可用，正在重试");
+        disconnectShizuku(2_000L, "副屏服务暂不可用，正在重试");
     }
 
     @Override public void onBindingDied(ComponentName name) {
-        if (closed) return;
-        if (embeddedRemote) {
-            requested = false;
-            return;
-        }
+        disconnectShizuku(1_000L, "副屏服务已重启，正在重连");
+    }
+
+    private void disconnectShizuku(long delay, String reason) {
+        if (closed || embeddedRemote) return;
+        boolean changed = remote != null;
         remote = null;
-        remoteBinder = null;
         diagnostics.set("副屏服务未连接");
         requested = false;
-        retryAt = android.os.SystemClock.elapsedRealtime() + 1_000L;
-        message.accept("副屏服务已重启，正在重连");
+        retryAt = android.os.SystemClock.elapsedRealtime() + delay;
+        if (changed) notifyRemoteChanged();
+        message.accept(reason);
     }
 
     boolean attach(int slot, Surface surface, int width, int height, int dpi, String app, String task,
@@ -270,25 +235,30 @@ final class PanelConnection implements ServiceConnection {
         if (closed || commands.isShutdown() || !surface.isValid()) return false;
         try {
             commands.execute(() -> {
-                boolean success = false;
-                if (remote != bridge || closed || !surface.isValid()) {
-                    if (callback != null) callback.done(false);
-                    return;
-                }
+                boolean attached = false;
                 try {
-                    if (bridge.attach(slot, surface, width, height, dpi) < 0) {
+                    int display;
+                    // close() 必须在最后一次创建副屏之后执行 releaseAll()。
+                    synchronized (PanelConnection.this) {
+                        if (remote != bridge || closed || !surface.isValid()) return;
+                        display = bridge.attach(slot, surface, width, height, dpi);
+                    }
+                    if (display < 0) {
                         message.accept("手机系统拒绝创建副屏");
-                    } else if (task != null && !bridge.move(slot, task)) {
+                        return;
+                    }
+                    if (remote != bridge || closed || !surface.isValid()) return;
+                    // 此后即使调用失败，也无法确定远端是否已经执行，不能自动重放。
+                    attached = true;
+                    if (task != null && !bridge.move(slot, task)) {
                         message.accept("系统不允许移动此任务，请从应用列表打开");
                     } else if (task == null && app != null && !bridge.launch(slot, app)) {
                         message.accept("此应用未能在副屏打开");
-                    } else {
-                        success = true;
                     }
                 } catch (RemoteException | RuntimeException error) {
                     message.accept("副屏服务不可用，请重新启动副屏服务");
                 } finally {
-                    if (callback != null) callback.done(success);
+                    if (callback != null) callback.done(attached);
                 }
             });
             return true;
@@ -303,7 +273,9 @@ final class PanelConnection implements ServiceConnection {
         if (bridge != null && !commands.isShutdown()) {
             try {
                 commands.execute(() -> {
-                    try { bridge.detach(slot); } catch (RemoteException | RuntimeException ignored) { }
+                    try {
+                        if (remote == bridge && !closed) bridge.detach(slot);
+                    } catch (RemoteException | RuntimeException ignored) { }
                 });
             } catch (RuntimeException rejected) { }
         }
@@ -313,15 +285,27 @@ final class PanelConnection implements ServiceConnection {
         IPanes bridge = remote;
         if (bridge == null || closed || commands.isShutdown() || !surface.isValid()) return -1;
         try {
-            return bridge.attachDesktop(surface, width, height, dpi);
+            int id = bridge.attachDesktop(surface, width, height, dpi);
+            if (id >= 0) {
+                desktopId = id;
+                desktopOwner = bridge;
+            }
+            return id;
         } catch (RemoteException | RuntimeException unavailable) {
             return -1;
         }
     }
 
+    // 服务切换时，旧进程的显示可能仍在系统中，不能当作新进程的桌面复用。
+    synchronized boolean ownsDesktop(int id) {
+        return id >= 0 && desktopId == id && desktopOwner == remote && ready();
+    }
+
     synchronized void detachDesktop() {
-        IPanes bridge = remote;
-        if (bridge == null || closed) return;
+        IPanes bridge = desktopOwner;
+        desktopOwner = null;
+        desktopId = -1;
+        if (bridge == null || closed || bridge != remote) return;
         try {
             bridge.detachDesktop();
         } catch (RemoteException | RuntimeException ignored) { }
@@ -330,9 +314,10 @@ final class PanelConnection implements ServiceConnection {
     void background(int slot) {
         if (slot < 0 || slot > 1) return;
         IPanes bridge = remote;
-        if (bridge == null || closed || controls.isShutdown()) return;
+        if (bridge == null || closed || commands.isShutdown()) return;
         try {
-            controls.execute(() -> {
+            // 与 attach、launch 和 move 按用户操作顺序执行，防止旧操作把新任务送回后台。
+            commands.execute(() -> {
                 try {
                     if (remote == bridge && !closed) bridge.background(slot);
                 } catch (RemoteException | RuntimeException ignored) { }
@@ -344,39 +329,29 @@ final class PanelConnection implements ServiceConnection {
         if (slot < 0 || slot > 1) return false;
         IPanes bridge = remote;
         if (bridge == null || closed || commands.isShutdown()) return false;
-        TouchCommand command = new TouchCommand(bridge, slot, MotionEvent.obtain(event));
+        int action = event.getActionMasked();
+        PanelCommands.Move move = action == MotionEvent.ACTION_MOVE && event.getPointerCount() <= 2
+                ? new PanelCommands.Move(bridge, slot, event.getDownTime(), event.getDeviceId(),
+                        event.getSource(), event.getPointerId(0),
+                        event.getPointerCount() == 2 ? event.getPointerId(1) : -1,
+                        event.getButtonState(), event.getMetaState())
+                : null;
+        boolean ending = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP
+                || action == MotionEvent.ACTION_CANCEL;
+        MotionEvent copy = MotionEvent.obtain(event);
         try {
-            commands.execute(command);
+            commands.execute(new PanelCommands.Touch(move, ending) {
+                @Override void dispatch() {
+                    try {
+                        if (remote == bridge && !closed) bridge.touch(slot, copy);
+                    } catch (RemoteException | RuntimeException ignored) { }
+                }
+
+                @Override void recycle() { copy.recycle(); }
+            });
             return true;
         } catch (RuntimeException unavailable) {
-            command.recycle();
             return false;
-        }
-    }
-
-    private static final class TouchCommand implements Runnable {
-        private final IPanes bridge;
-        private final int slot;
-        private final MotionEvent event;
-        private final AtomicBoolean recycled = new AtomicBoolean();
-
-        TouchCommand(IPanes bridge, int slot, MotionEvent event) {
-            this.bridge = bridge;
-            this.slot = slot;
-            this.event = event;
-        }
-
-        @Override public void run() {
-            try {
-                bridge.touch(slot, event);
-            } catch (RemoteException | RuntimeException ignored) {
-            } finally {
-                recycle();
-            }
-        }
-
-        void recycle() {
-            if (recycled.compareAndSet(false, true)) event.recycle();
         }
     }
 
@@ -459,12 +434,10 @@ final class PanelConnection implements ServiceConnection {
         requested = false;
         IPanes bridge = remote;
         remote = null;
-        remoteBinder = null;
+        desktopOwner = null;
+        desktopId = -1;
         embeddedRemote = false;
-        for (Runnable pending : commands.shutdownNow()) {
-            if (pending instanceof TouchCommand touch) touch.recycle();
-        }
-        controls.shutdownNow();
+        commands.close();
         try {
             if (bridge != null) bridge.releaseAll();
         } catch (RemoteException | RuntimeException ignored) { }

@@ -11,7 +11,6 @@ import android.app.RemoteInput;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
-import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Insets;
 import android.graphics.Typeface;
@@ -40,6 +39,8 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import dev.carlive.WirelessPairingService.NoticeAccess;
 
 import java.io.IOException;
 import java.util.concurrent.ExecutorService;
@@ -70,17 +71,16 @@ public final class WirelessStartActivity extends Activity {
     private Button startButton;
     private Button discoverButton;
     private Button notificationButton;
+    private final Runnable restartScan = this::startDiscovery;
     private AdbMdns pairDiscovery;
     private AdbMdns connectDiscovery;
-    private boolean pairPortEdited;
-    private boolean connectPortEdited;
-    private boolean updatingPairPort;
-    private boolean updatingConnectPort;
-    private volatile int discoveredPairPort;
-    private volatile int discoveredConnectPort;
+    private final PortEntry pairEntry = new PortEntry();
+    private final PortEntry connectEntry = new PortEntry();
     private int notificationPort;
-    private int notificationConnectPort;
+    private PendingIntent notificationReply;
     private boolean openWirelessAfterPermission;
+    private boolean returningFromNoticeSettings;
+    private boolean askedForNotifications;
     private long lastResultSeenAt;
     private LinearLayout connectedSection;
     private LinearLayout setupSection;
@@ -104,7 +104,7 @@ public final class WirelessStartActivity extends Activity {
                 Log.i(TAG, "本机无线配对加密库可用");
             } catch (Throwable failure) {
                 Log.e(TAG, "本机无线配对加密库不可用", failure);
-                postStatus("本机无线配对库不可用：" + WirelessErrors.shortMessage(failure), WARN);
+                postStatus(WirelessErrors.message(failure, true), WARN);
             }
         });
     }
@@ -117,18 +117,19 @@ public final class WirelessStartActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         EmbeddedBridge.addListener(embeddedListener);
-        if (notificationButton != null) {
-            notificationButton.setText(canNotify() ? "通知栏输入配对码" : "允许通知并在通知栏输入");
-        }
-        if (openWirelessAfterPermission && canNotify()) {
-            openWirelessAfterPermission = false;
-            openWirelessSettings();
-            postWaitingNotification();
+        NoticeAccess access = WirelessPairingService.noticeAccess(this);
+        updateNotificationButton(access);
+        if (access != NoticeAccess.ALLOWED && notificationPort != 0) cancelPairingNotification();
+        if (returningFromNoticeSettings) {
+            returningFromNoticeSettings = false;
+            afterNotificationRequest(access);
         }
         WirelessPairingService.Result result = WirelessPairingService.lastResult();
-        if (result != null && result.at > lastResultSeenAt) {
+        long openedResult = getIntent().getLongExtra(WirelessPairingService.EXTRA_RESULT_AT, -1);
+        getIntent().removeExtra(WirelessPairingService.EXTRA_RESULT_AT);
+        if (result != null && (result.at > lastResultSeenAt || result.at == openedResult)) {
             lastResultSeenAt = result.at;
-            if (result.success) cancelPairingNotification();
+            cancelPairingNotification();
             setStatus(result.message, result.success ? ACCENT : WARN);
         }
         refreshState();
@@ -141,10 +142,11 @@ public final class WirelessStartActivity extends Activity {
 
     @Override protected void onDestroy() {
         destroyed.set(true);
+        main.removeCallbacks(restartScan);
         EmbeddedBridge.removeListener(embeddedListener);
         if (pairDiscovery != null) pairDiscovery.stop();
         if (connectDiscovery != null) connectDiscovery.stop();
-        if (isFinishing() && !WirelessPairingService.isActive()) cancelPairingNotification();
+        cancelPairingNotification();
         worker.shutdownNow();
         super.onDestroy();
     }
@@ -152,20 +154,31 @@ public final class WirelessStartActivity extends Activity {
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions,
                                                        int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode != REQUEST_NOTIFICATIONS) return;
-        if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            notificationButton.setText("通知栏输入配对码");
-            if (openWirelessAfterPermission) {
-                openWirelessAfterPermission = false;
-                openWirelessSettings();
-                postWaitingNotification();
-            } else {
-                showPairingNotification();
-            }
-        } else {
-            openWirelessAfterPermission = false;
-            setStatus("未允许通知，无法在系统配对弹窗保持打开时输入配对码。请允许通知后再试。", WARN);
+        if (requestCode != REQUEST_NOTIFICATIONS || destroyed.get()) return;
+        NoticeAccess access = WirelessPairingService.noticeAccess(this);
+        updateNotificationButton(access);
+        afterNotificationRequest(access);
+    }
+
+    private void updateNotificationButton(NoticeAccess access) {
+        notificationButton.setText(switch (access) {
+            case ALLOWED -> "通知栏输入配对码";
+            case CHANNEL_DISABLED -> "开启「无线调试配对」通知";
+            case UNAVAILABLE -> "通知不可用，请手动输入";
+            default -> "允许通知并在通知栏输入";
+        });
+    }
+
+    private void afterNotificationRequest(NoticeAccess access) {
+        boolean openSettings = openWirelessAfterPermission;
+        openWirelessAfterPermission = false;
+        if (access != NoticeAccess.ALLOWED) {
+            setStatus(access == NoticeAccess.CHANNEL_DISABLED
+                    ? "「无线调试配对」通知已关闭。请开启该通知类别或改用手动输入。"
+                    : "无法发送配对通知，请允许行屏通知或改用手动输入。", WARN);
         }
+        if (openSettings) openWirelessSettings();
+        else if (access == NoticeAccess.ALLOWED) showPairingNotification();
     }
 
     private View buildPage() {
@@ -249,22 +262,18 @@ public final class WirelessStartActivity extends Activity {
         place(pairingSection, notificationButton, 10, 50);
 
         heading(pairingSection, "手动输入（备用）");
-        place(pairingSection, text("只有在通知栏输入不可用时，才需要在下面手动填写端口和配对码。", LABEL, MUTED, false), 6, 0);
+        place(pairingSection, text("通知栏输入不可用时，可在下面填写端口和配对码。重新发现会保留手填端口，清空后恢复自动选择。", LABEL, MUTED, false), 6, 0);
         discoveryStatus = text("正在自动发现本机无线调试端口…", LABEL, MUTED, false);
         place(pairingSection, discoveryStatus, 6, 0);
 
         place(pairingSection, text("配对端口（来自「使用配对码配对设备」弹窗）", LABEL, MUTED, false), 14, 0);
         pairPortInput = input("例如 37891", InputType.TYPE_CLASS_NUMBER, 5);
-        pairPortInput.addTextChangedListener(new SimpleWatcher(() -> {
-            if (!updatingPairPort) pairPortEdited = true;
-        }));
+        watchPort(pairPortInput, pairEntry);
         place(pairingSection, pairPortInput, 6, 52);
 
         place(pairingSection, text("连接端口（来自无线调试主页面）", LABEL, MUTED, false), 12, 0);
         connectPortInput = input("例如 42195", InputType.TYPE_CLASS_NUMBER, 5);
-        connectPortInput.addTextChangedListener(new SimpleWatcher(() -> {
-            if (!updatingConnectPort) connectPortEdited = true;
-        }));
+        watchPort(connectPortInput, connectEntry);
         place(pairingSection, connectPortInput, 6, 52);
 
         place(pairingSection, text("6 位配对码", LABEL, MUTED, false), 12, 0);
@@ -310,7 +319,6 @@ public final class WirelessStartActivity extends Activity {
         connectedSection.setVisibility(connected ? View.VISIBLE : View.GONE);
         setupSection.setVisibility(connected ? View.GONE : View.VISIBLE);
         if (connected) {
-            if (!AdbKey.isPaired(this)) AdbKey.markPaired(this);
             if (status != null) status.setVisibility(View.GONE);
             return;
         }
@@ -335,19 +343,22 @@ public final class WirelessStartActivity extends Activity {
     }
 
     private void startDiscovery() {
+        if (destroyed.get()) return;
         pairDiscovery = new AdbMdns(this, AdbMdns.TLS_PAIRING, port -> {
             if (destroyed.get()) return;
-            discoveredPairPort = port;
-            if (!pairPortEdited) setPort(pairPortInput, port, true);
+            updatePort(pairPortInput, pairEntry, port);
             updateDiscoveryStatus();
-            maybePostPairingNotification();
+            if (port == 0) cancelPairingNotification();
+            else if (!pairEntry.manual && port != notificationPort
+                    && !PanelConnection.embeddedAvailable()
+                    && (!connectEntry.manual || parsePort(connectPortInput) > 0)) {
+                postPairingNotification(port);
+            }
         });
         connectDiscovery = new AdbMdns(this, AdbMdns.TLS_CONNECT, port -> {
             if (destroyed.get()) return;
-            discoveredConnectPort = port;
-            if (!connectPortEdited) setPort(connectPortInput, port, false);
+            updatePort(connectPortInput, connectEntry, port);
             updateDiscoveryStatus();
-            if (notificationPort > 0) postPairingNotification(notificationPort);
         });
         pairDiscovery.start();
         connectDiscovery.start();
@@ -355,48 +366,28 @@ public final class WirelessStartActivity extends Activity {
 
     private void restartDiscovery() {
         if (busy.get()) return;
-        pairPortEdited = false;
-        connectPortEdited = false;
-        setPort(pairPortInput, 0, true);
-        setPort(connectPortInput, 0, false);
-        discoveredPairPort = 0;
-        discoveredConnectPort = 0;
         cancelPairingNotification();
         if (pairDiscovery != null) pairDiscovery.stop();
         if (connectDiscovery != null) connectDiscovery.stop();
+        updatePort(pairPortInput, pairEntry, 0);
+        updatePort(connectPortInput, connectEntry, 0);
         updateDiscoveryStatus();
-        main.postDelayed(() -> {
-            if (destroyed.get()) return;
-            pairDiscovery = new AdbMdns(this, AdbMdns.TLS_PAIRING, port -> {
-                if (destroyed.get()) return;
-                discoveredPairPort = port;
-                if (!pairPortEdited) setPort(pairPortInput, port, true);
-                updateDiscoveryStatus();
-                maybePostPairingNotification();
-            });
-            connectDiscovery = new AdbMdns(this, AdbMdns.TLS_CONNECT, port -> {
-                if (destroyed.get()) return;
-                discoveredConnectPort = port;
-                if (!connectPortEdited) setPort(connectPortInput, port, false);
-                updateDiscoveryStatus();
-                if (notificationPort > 0) postPairingNotification(notificationPort);
-            });
-            pairDiscovery.start();
-            connectDiscovery.start();
-        }, 350L);
+        main.removeCallbacks(restartScan);
+        main.postDelayed(restartScan, 350L);
     }
 
     private void updateDiscoveryStatus() {
         if (discoveryStatus == null) return;
-        String pair = discoveredPairPort > 0 ? String.valueOf(discoveredPairPort) : "等待中";
-        String connect = discoveredConnectPort > 0 ? String.valueOf(discoveredConnectPort) : "等待中";
+        String pair = pairEntry.discovered > 0 ? String.valueOf(pairEntry.discovered) : "等待中";
+        String connect = connectEntry.discovered > 0 ? String.valueOf(connectEntry.discovered) : "等待中";
         discoveryStatus.setText(getString(R.string.wireless_discovery_status, pair, connect));
     }
 
     private void pairAndStart() {
-        int pairPort = parsePort(pairPortInput);
+        int pairPort = currentPairPort();
         String code = codeInput.getText().toString().trim();
-        int connectPort = parsePort(connectPortInput);
+        int connectPort = manualConnectPort();
+        if (connectPort < 0) return;
         if (pairPort <= 0) {
             setStatus("请先填写系统配对弹窗里的配对端口，或等待自动发现。", WARN);
             return;
@@ -409,7 +400,7 @@ public final class WirelessStartActivity extends Activity {
         if (!beginBusy()) return;
         setStatus("正在连接配对端口并验证配对码…", ACCENT);
         worker.execute(() -> {
-            String stage = "pair";
+            boolean pairingStage = true;
             try {
                 AdbPairingClient.selfCheck();
                 AdbKey key = new AdbKey(getApplicationContext());
@@ -417,17 +408,22 @@ public final class WirelessStartActivity extends Activity {
                 pairing.start();
                 AdbKey.markPaired(getApplicationContext());
                 postStatus("配对成功，正在启动副屏服务…", ACCENT);
-                main.post(this::cancelPairingNotification);
+                main.post(() -> {
+                    if (destroyed.get()) return;
+                    cancelPairingNotification();
+                    pairingExpanded = false;
+                    refreshState();
+                });
 
-                stage = "start";
-                int port = connectPort > 0 ? connectPort : waitForPort(false, 6_000L);
+                pairingStage = false;
+                int port = connectPort > 0 ? connectPort : waitForConnectPort(6_000L);
                 if (port <= 0) {
                     throw new IOException("配对成功，但还没有发现连接端口。请回到系统无线调试页面查看连接端口，填入后点「已配对，直接启动」。");
                 }
                 startServiceWithKey(key, port);
                 succeeded();
             } catch (Throwable failure) {
-                failed(failure, "pair".equals(stage));
+                failed(failure, pairingStage);
             } finally {
                 endBusy();
             }
@@ -439,26 +435,21 @@ public final class WirelessStartActivity extends Activity {
             refreshState();
             return;
         }
-        int port = parsePort(connectPortInput);
-        if (port <= 0) port = discoveredConnectPort;
-        final int knownPort = port;
+        int knownPort = manualConnectPort();
+        if (knownPort < 0) return;
         if (!beginBusy()) return;
         setStatus("正在发现本机无线调试端口…", ACCENT);
         worker.execute(() -> {
             try {
-                int connectPort = knownPort > 0 ? knownPort : waitForPort(false, 5_000L);
+                int connectPort = knownPort > 0 ? knownPort : waitForConnectPort(5_000L);
                 if (connectPort <= 0) {
-                    throw new IOException("没有发现无线调试连接端口。请确认系统「无线调试」仍然开启；如果已经关闭或密钥失效，请点「重新配对」。");
+                    throw new IOException("没有发现连接端口。请打开系统「无线调试」页面后重试，或展开「重新配对」手填连接端口，再收起后直接启动。");
                 }
                 postStatus("正在连接本机无线调试…", ACCENT);
                 AdbKey key = new AdbKey(getApplicationContext());
                 startServiceWithKey(key, connectPort);
                 succeeded();
             } catch (Throwable failure) {
-                if (WirelessErrors.message(failure, false).contains("拒绝本机无线调试密钥")) {
-                    AdbKey.clearPaired(getApplicationContext());
-                    main.post(this::refreshState);
-                }
                 failed(failure, false);
             } finally {
                 endBusy();
@@ -467,37 +458,16 @@ public final class WirelessStartActivity extends Activity {
     }
 
     private void startServiceWithKey(AdbKey key, int port) throws Exception {
-        Throwable last = null;
-        for (int attempt = 1; attempt <= 3; attempt++) {
-            if (destroyed.get()) return;
-            postStatus("正在通过本机无线调试启动副屏服务（" + attempt + "/3）…", ACCENT);
-            try (AdbClient adb = new AdbClient("127.0.0.1", port, key)) {
-                adb.connect();
-                adb.shellCommand(EmbeddedLauncher.shellCommand(), null);
-            } catch (Throwable failure) {
-                last = failure;
-                pause(700L);
-                continue;
-            }
-
-            long deadline = SystemClock.uptimeMillis() + 6_000L;
-            while (SystemClock.uptimeMillis() < deadline) {
-                if (PanelConnection.embeddedAvailable()) return;
-                pause(250L);
-            }
-            last = new IOException("副屏服务进程已启动，但没有连接到行屏应用");
-        }
-        if (last instanceof Exception) throw (Exception) last;
-        if (last != null) throw new IOException("副屏服务启动失败", last);
-        throw new IOException("副屏服务启动失败");
+        EmbeddedLauncher.start(key, port, destroyed::get, attempt ->
+                postStatus("正在通过本机无线调试启动副屏服务（" + attempt + "/3）…", ACCENT));
     }
 
-    private int waitForPort(boolean pairing, long timeoutMillis) {
+    private int waitForConnectPort(long timeoutMillis) throws InterruptedException {
         long deadline = SystemClock.uptimeMillis() + timeoutMillis;
         while (SystemClock.uptimeMillis() < deadline && !destroyed.get()) {
-            int port = pairing ? discoveredPairPort : discoveredConnectPort;
+            int port = connectEntry.discovered;
             if (port > 0) return port;
-            pause(200L);
+            Thread.sleep(200L);
         }
         return 0;
     }
@@ -516,32 +486,18 @@ public final class WirelessStartActivity extends Activity {
     }
 
     private void failed(Throwable failure, boolean pairingStage) {
+        if (destroyed.get()) return;
+        if (!pairingStage && WirelessErrors.keyRejected(failure)) {
+            AdbKey.clearPaired(getApplicationContext());
+            main.post(this::refreshState);
+        }
         Log.w(TAG, "无线启动失败", failure);
         postStatus(WirelessErrors.message(failure, pairingStage), WARN);
     }
 
     private void openWirelessSettingsWithPermission() {
-        if (canNotify()) {
-            openWirelessSettings();
-            postWaitingNotification();
-            return;
-        }
-        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED) {
-            openWirelessAfterPermission = true;
-            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
-            return;
-        }
-        openWirelessAfterPermission = true;
-        setStatus("请允许行屏发送通知，返回后会自动继续打开无线调试。", WARN);
-        Intent settings = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
-        try {
-            startActivity(settings);
-        } catch (RuntimeException failure) {
-            openWirelessAfterPermission = false;
-            setStatus("请在系统设置中允许行屏发送通知，然后重试。", WARN);
-        }
+        if (canNotify()) openWirelessSettings();
+        else requestNotificationAccess(true);
     }
 
     private void openWirelessSettings() {
@@ -549,6 +505,9 @@ public final class WirelessStartActivity extends Activity {
         intent.putExtra(":settings:fragment_args_key", "toggle_adb_wireless");
         try {
             startActivity(intent);
+            int port = currentPairPort();
+            if (port > 0) postPairingNotification(port);
+            else postWaitingNotification();
         } catch (RuntimeException failure) {
             setStatus("无法打开开发者选项，请手动进入「设置 → 开发者选项 → 无线调试」。", WARN);
         }
@@ -570,39 +529,42 @@ public final class WirelessStartActivity extends Activity {
 
     private void notificationAction() {
         if (!canNotify()) {
-            requestNotificationAccess();
+            requestNotificationAccess(false);
             return;
         }
         showPairingNotification();
     }
 
-    private void maybePostPairingNotification() {
-        if (destroyed.get() || !canNotify()) return;
-        int port = parsePort(pairPortInput);
-        if (port <= 0) port = discoveredPairPort;
-        if (port <= 0) return;
-        int connectPort = currentConnectPort();
-        if (port == notificationPort && connectPort == notificationConnectPort) return;
-        postPairingNotification(port);
+    private int currentPairPort() {
+        return pairEntry.manual ? parsePort(pairPortInput) : pairEntry.discovered;
     }
 
-    private int currentConnectPort() {
+    // 自动端口可能在配对过程中失效。只对手工指定的连接端口做快照。
+    private int manualConnectPort() {
+        if (!connectEntry.manual) return 0;
         int port = parsePort(connectPortInput);
-        return port > 0 ? port : discoveredConnectPort;
+        if (port < 0) {
+            pairingExpanded = true;
+            refreshState();
+            setStatus("连接端口应在 1 到 65535 之间，清空可使用自动发现。", WARN);
+            connectPortInput.requestFocus();
+        }
+        return port;
     }
 
     private void showPairingNotification() {
-        int port = parsePort(pairPortInput);
-        if (port <= 0) port = discoveredPairPort;
+        int port = currentPairPort();
         if (port <= 0) {
-            setStatus("还没有发现配对端口。请先打开系统「使用配对码配对设备」弹窗，等待配对端口出现。", WARN);
+            setStatus(pairEntry.manual ? "配对端口应在 1 到 65535 之间，清空可使用自动发现。"
+                    : "还没有发现配对端口。请先打开系统「使用配对码配对设备」弹窗，等待配对端口出现。", WARN);
             return;
         }
         postPairingNotification(port);
     }
 
     private void postWaitingNotification() {
-        if (!canNotify()) return;
+        if (!canNotify() || busy.get() || WirelessPairingService.isActive()) return;
+        clearReply();
         Notification notification = new Notification.Builder(this, WirelessPairingService.CHANNEL_ID)
                 .setSmallIcon(R.drawable.transfer)
                 .setContentTitle("行屏无线启动")
@@ -614,15 +576,15 @@ public final class WirelessStartActivity extends Activity {
                 .setCategory(Notification.CATEGORY_STATUS)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .build();
-        getSystemService(NotificationManager.class).notify(
-                WirelessPairingService.PAIRING_NOTIFICATION_ID, notification);
+        WirelessPairingService.postNotice(this, WirelessPairingService.PAIRING_NOTIFICATION_ID, notification);
     }
 
     private void postPairingNotification(int port) {
-        if (!canNotify()) return;
-        int connectPort = currentConnectPort();
-        notificationPort = port;
-        notificationConnectPort = connectPort;
+        if (!canNotify() || busy.get() || WirelessPairingService.isActive()) return;
+        // 连接端口由服务在配对成功后重新发现，避免更新正在输入的通知或沿用旧端口。
+        int connectPort = manualConnectPort();
+        if (connectPort < 0) return;
+        clearReply();
         int pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= 31) pendingFlags |= PendingIntent.FLAG_MUTABLE;
 
@@ -652,42 +614,66 @@ public final class WirelessStartActivity extends Activity {
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .addAction(action)
                 .build();
-        getSystemService(NotificationManager.class).notify(
-                WirelessPairingService.PAIRING_NOTIFICATION_ID, notification);
+        if (WirelessPairingService.postNotice(this,
+                WirelessPairingService.PAIRING_NOTIFICATION_ID, notification)) {
+            notificationPort = port;
+            notificationReply = replyPending;
+        } else {
+            replyPending.cancel();
+        }
     }
 
     private void cancelPairingNotification() {
-        getSystemService(NotificationManager.class).cancel(
-                WirelessPairingService.PAIRING_NOTIFICATION_ID);
+        if (!WirelessPairingService.isActive()) {
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager != null) manager.cancel(WirelessPairingService.PAIRING_NOTIFICATION_ID);
+        }
+        clearReply();
+    }
+
+    private void clearReply() {
+        if (notificationReply != null) notificationReply.cancel();
+        notificationReply = null;
         notificationPort = 0;
-        notificationConnectPort = 0;
     }
 
     private boolean canNotify() {
-        NotificationManager manager = getSystemService(NotificationManager.class);
-        if (manager == null || !manager.areNotificationsEnabled()) return false;
-        return Build.VERSION.SDK_INT < 33
-                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                == PackageManager.PERMISSION_GRANTED;
+        return WirelessPairingService.noticeAccess(this) == NoticeAccess.ALLOWED;
     }
 
-    private void requestNotificationAccess() {
-        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED) {
+    private void requestNotificationAccess(boolean openWireless) {
+        openWirelessAfterPermission = openWireless;
+        NoticeAccess access = WirelessPairingService.noticeAccess(this);
+        if (access == NoticeAccess.UNAVAILABLE || access == NoticeAccess.ALLOWED) {
+            afterNotificationRequest(access);
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 33 && access == NoticeAccess.NEED_PERMISSION && !askedForNotifications) {
+            askedForNotifications = true;
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
             return;
         }
-        Intent settings = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        boolean channelDisabled = access == NoticeAccess.CHANNEL_DISABLED;
+        Intent settings = new Intent(channelDisabled
+                ? Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS : Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                 .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+        if (channelDisabled) settings.putExtra(Settings.EXTRA_CHANNEL_ID, WirelessPairingService.CHANNEL_ID);
         try {
+            returningFromNoticeSettings = true;
             startActivity(settings);
         } catch (RuntimeException failure) {
-            setStatus("请在系统设置中允许行屏发送通知。", WARN);
+            returningFromNoticeSettings = false;
+            afterNotificationRequest(access);
         }
     }
 
     private boolean beginBusy() {
+        if (WirelessPairingService.isActive()) {
+            setStatus("正在处理通知栏配对，请稍候…", ACCENT);
+            return false;
+        }
         if (!busy.compareAndSet(false, true)) return false;
+        cancelPairingNotification();
         setBusy(true);
         return true;
     }
@@ -722,14 +708,38 @@ public final class WirelessStartActivity extends Activity {
         });
     }
 
-    private void setPort(EditText field, int port, boolean pairing) {
-        if (field == null) return;
-        if (pairing) updatingPairPort = true;
-        else updatingConnectPort = true;
-        field.setText(port > 0 ? String.valueOf(port) : "");
-        if (port > 0) field.setSelection(field.getText().length());
-        if (pairing) updatingPairPort = false;
-        else updatingConnectPort = false;
+    static final class PortEntry {
+        volatile int discovered;
+        boolean manual;
+        private boolean filling;
+
+        boolean discover(int port) {
+            discovered = port;
+            return !manual;
+        }
+
+        boolean edit(boolean hasText) {
+            if (filling) return false;
+            manual = hasText;
+            return true;
+        }
+    }
+
+    private void watchPort(EditText field, PortEntry entry) {
+        field.addTextChangedListener(new SimpleWatcher(() -> {
+            if (entry.edit(field.length() > 0) && notificationPort > 0) cancelPairingNotification();
+        }));
+    }
+
+    private void updatePort(EditText field, PortEntry entry, int port) {
+        if (!entry.discover(port)) return;
+        entry.filling = true;
+        try {
+            field.setText(port > 0 ? String.valueOf(port) : "");
+            if (port > 0) field.setSelection(field.length());
+        } finally {
+            entry.filling = false;
+        }
     }
 
     private static int parsePort(EditText field) {
@@ -740,11 +750,6 @@ public final class WirelessStartActivity extends Activity {
         } catch (NumberFormatException invalid) {
             return -1;
         }
-    }
-
-    private static void pause(long millis) {
-        try { Thread.sleep(millis); }
-        catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
     }
 
     private int dp(float value) {

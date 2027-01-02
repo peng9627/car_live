@@ -16,6 +16,12 @@ import javax.net.ssl.SSLSocket;
 final class AdbClient implements Closeable {
     private static final String TAG = "CarLiveWireless";
 
+    static final class KeyRejectedException extends IOException {
+        KeyRejectedException() {
+            super("ADB 拒绝本机无线调试密钥");
+        }
+    }
+
     private final String host;
     private final int port;
     private final AdbKey key;
@@ -82,7 +88,7 @@ final class AdbClient implements Closeable {
                         sentPublicKey = true;
                         continue;
                     }
-                    throw new IOException("ADB 拒绝本机无线调试密钥");
+                    throw new KeyRejectedException();
                 }
                 if (message.command == AdbProtocol.A_CNXN) {
                     Log.i(TAG, "已连接本机无线调试");

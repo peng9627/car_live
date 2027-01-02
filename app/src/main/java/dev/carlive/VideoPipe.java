@@ -6,6 +6,7 @@ import android.media.MediaFormat;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.SystemClock;
 import android.view.Surface;
 
 import java.io.IOException;
@@ -14,6 +15,7 @@ import java.nio.ByteBuffer;
 final class VideoPipe implements AutoCloseable {
     interface Sink {
         void frame(VideoPipe source, byte[] data, long timeUs);
+        void refreshPreview(VideoPipe source);
         void error(VideoPipe source, String reason);
     }
 
@@ -26,12 +28,13 @@ final class VideoPipe implements AutoCloseable {
     private final Handler handler;
     private final MediaCodec encoder;
     private volatile boolean closed;
-    private byte[] headers = Wire.EMPTY;
-    private MediaFormat format;
+    private Avc avc;
     private MediaCodec decoder;
     private Surface preview;
-    private boolean waitForSync = true;
-    private long lastSyncRequest;
+    private final PreviewSync sync = new PreviewSync();
+    private final Runnable retrySync = this::requestSync;
+    private final Runnable drainPreview = this::drain;
+    private final MediaCodec.BufferInfo decoded = new MediaCodec.BufferInfo();
     private volatile boolean released;
 
     VideoPipe(int width, int height, int fps, Sink sink) throws IOException {
@@ -76,11 +79,16 @@ final class VideoPipe implements AutoCloseable {
             encoderInputSurface = input;
             encoder.start();
         } catch (IOException | RuntimeException problem) {
+            closed = true;
             if (scaler != null) {
                 try { scaler.close(); } catch (RuntimeException ignored) { }
             }
-            if (input != null) input.release();
-            if (codec != null) codec.release();
+            if (input != null) {
+                try { input.release(); } catch (RuntimeException ignored) { }
+            }
+            if (codec != null) {
+                try { codec.release(); } catch (RuntimeException ignored) { }
+            }
             worker.quitSafely();
             throw problem;
         }
@@ -89,7 +97,18 @@ final class VideoPipe implements AutoCloseable {
     private static byte[] copy(ByteBuffer source) {
         byte[] data = new byte[source.remaining()];
         source.duplicate().get(data);
-        return Avc.annexB(data);
+        return data;
+    }
+
+    private static byte[] takeOutput(MediaCodec codec, int index, MediaCodec.BufferInfo info) {
+        try {
+            ByteBuffer buffer = codec.getOutputBuffer(index);
+            if (buffer == null || info.size == 0) return null;
+            buffer.position(info.offset).limit(info.offset + info.size);
+            return copy(buffer);
+        } finally {
+            codec.releaseOutputBuffer(index, false);
+        }
     }
 
     private final MediaCodec.Callback callback = new MediaCodec.Callback() {
@@ -101,48 +120,93 @@ final class VideoPipe implements AutoCloseable {
 
         @Override public void onOutputFormatChanged(MediaCodec codec, MediaFormat next) {
             if (closed) return;
-            format = next;
-            headers = Wire.EMPTY;
+            avc = new Avc();
             for (String key : new String[]{"csd-0", "csd-1"}) {
                 ByteBuffer buffer = next.getByteBuffer(key);
-                if (buffer != null) headers = Avc.prepend(headers, copy(buffer));
+                if (buffer != null) avc.configure(copy(buffer));
             }
             restartPreview();
         }
 
         @Override public void onOutputBufferAvailable(MediaCodec codec, int index, MediaCodec.BufferInfo info) {
-            if (closed) {
-                codec.releaseOutputBuffer(index, false);
+            // quitSafely 可能在编码器释放后继续派发已入队的回调。
+            if (closed) return;
+            byte[] frame;
+            try {
+                frame = takeOutput(codec, index, info);
+            } catch (IllegalStateException | IllegalArgumentException unavailable) {
+                if (!closed) sink.error(VideoPipe.this, "视频编码输出中断");
                 return;
             }
-            try {
-                ByteBuffer buffer = codec.getOutputBuffer(index);
-                if (buffer == null || info.size == 0) return;
-                buffer.position(info.offset).limit(info.offset + info.size);
-                byte[] frame = copy(buffer);
-                if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                    if (headers.length == 0) headers = frame;
-                    return;
-                }
-                boolean key = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
-                sink.frame(VideoPipe.this, key ? Avc.prepend(headers, frame) : frame, info.presentationTimeUs);
-                if (decoder != null && (key || !waitForSync)) decode(frame, info.presentationTimeUs);
-            } finally {
-                codec.releaseOutputBuffer(index, false);
+            if (frame == null || closed) return;
+            if (avc == null) avc = new Avc();
+            if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                if (avc.configure(frame)) restartPreview();
+                return;
             }
+            frame = avc.frame(frame);
+            if (frame.length == 0) {
+                sync.requestForCar();
+                if (decoder != null) sync.dropped();
+                requestSync();
+                return;
+            }
+            boolean key = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0 || Avc.isIdr(frame);
+            sink.frame(VideoPipe.this, key ? Avc.prepend(avc.headers(), frame) : frame, info.presentationTimeUs);
+            if (!closed && decoder != null) decode(frame, info.presentationTimeUs, key);
         }
     };
 
+    static final class PreviewSync {
+        private static final long INTERVAL = 250;
+        private long nextRequest;
+        private boolean waiting;
+        private boolean carPending;
+
+        boolean waiting() { return waiting; }
+        boolean accepts(boolean key) { return key || !waiting; }
+        void dropped() { waiting = true; }
+        void clearPreview() { waiting = false; }
+        void requestForCar() { carPending = true; }
+        boolean pending() { return waiting || carPending; }
+        long delay(long now) { return Math.max(0L, nextRequest - now); }
+        boolean request(long now) {
+            if (!pending() || delay(now) > 0) return false;
+            carPending = false;
+            nextRequest = now + INTERVAL;
+            return true;
+        }
+    }
+
     void sync() {
         post(() -> {
-            if (closed) return;
-            long now = android.os.SystemClock.elapsedRealtime();
-            if (now - lastSyncRequest < 250) return;
-            lastSyncRequest = now;
-            Bundle request = new Bundle();
-            request.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
-            try { encoder.setParameters(request); } catch (IllegalStateException ignored) { }
+            sync.requestForCar();
+            requestSync();
         });
+    }
+
+    private void requestSync() {
+        if (closed) return;
+        handler.removeCallbacks(retrySync);
+        if (decoder == null || !preview.isValid()) sync.clearPreview();
+        if (!sync.pending()) return;
+        long now = SystemClock.elapsedRealtime();
+        // 同一限频窗口的请求合并到窗口末尾。预览恢复或关闭不撤销车机请求。
+        if (!sync.request(now)) {
+            handler.postDelayed(retrySync, sync.delay(now));
+            return;
+        }
+        Bundle request = new Bundle();
+        request.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+        try { encoder.setParameters(request); } catch (IllegalStateException | IllegalArgumentException ignored) { }
+        sink.refreshPreview(this);
+        // 静止画面可能没有更多编码回调，重试不能依赖下一帧到达。
+        if (sync.waiting()) handler.postDelayed(retrySync, 750);
+    }
+
+    private void waitForKeyFrame() {
+        sync.dropped();
+        requestSync();
     }
 
     void preview(Surface target) {
@@ -160,31 +224,41 @@ final class VideoPipe implements AutoCloseable {
 
     private void restartPreview() {
         stopDecoder();
-        if (preview == null || !preview.isValid() || format == null) return;
+        if (closed || preview == null || !preview.isValid() || avc == null) return;
         try {
             decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
             MediaFormat config = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
-            for (String key : new String[]{"csd-0", "csd-1"}) {
-                ByteBuffer value = format.getByteBuffer(key);
-                if (value != null) config.setByteBuffer(key, value.duplicate());
-            }
+            if (avc.sps().length > 0) config.setByteBuffer("csd-0", ByteBuffer.wrap(avc.sps()));
+            if (avc.pps().length > 0) config.setByteBuffer("csd-1", ByteBuffer.wrap(avc.pps()));
             decoder.configure(config, preview, null, 0);
             decoder.start();
-            waitForSync = true;
-            sync();
+            waitForKeyFrame();
         } catch (IOException | RuntimeException unavailable) {
             stopDecoder();
         }
     }
 
-    private void decode(byte[] frame, long timeUs) {
+    private void drain() {
+        if (closed || decoder == null) return;
         try {
-            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-            int index;
-            while ((index = decoder.dequeueOutputBuffer(info, 0)) >= 0) decoder.releaseOutputBuffer(index, true);
+            while (true) {
+                int index = decoder.dequeueOutputBuffer(decoded, 0);
+                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue;
+                if (index < 0) return;
+                decoder.releaseOutputBuffer(index, true);
+            }
+        } catch (RuntimeException gone) {
+            stopDecoder();
+        }
+    }
+
+    private void decode(byte[] frame, long timeUs, boolean key) {
+        drain();
+        if (closed || decoder == null || !sync.accepts(key)) return;
+        try {
             int input = decoder.dequeueInputBuffer(0);
             if (input < 0) {
-                waitForSync = true;
+                waitForKeyFrame();
                 return;
             }
             ByteBuffer buffer = decoder.getInputBuffer(input);
@@ -195,13 +269,22 @@ final class VideoPipe implements AutoCloseable {
             buffer.clear();
             buffer.put(frame);
             decoder.queueInputBuffer(input, 0, frame.length, timeUs, 0);
-            waitForSync = false;
+            if (sync.waiting()) {
+                sync.clearPreview();
+                if (!sync.pending()) handler.removeCallbacks(retrySync);
+                // 静止桌面可能只返回一帧，单独取出刚提交的图像。
+                handler.removeCallbacks(drainPreview);
+                handler.postDelayed(drainPreview, 100);
+            }
         } catch (RuntimeException gone) {
             stopDecoder();
         }
     }
 
     private void stopDecoder() {
+        sync.clearPreview();
+        if (closed || !sync.pending()) handler.removeCallbacks(retrySync);
+        handler.removeCallbacks(drainPreview);
         if (decoder != null) {
             try { decoder.release(); } catch (RuntimeException ignored) { }
         }

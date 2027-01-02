@@ -1,15 +1,13 @@
 package dev.carlive;
 
+import android.net.ssl.SSLSockets;
+import android.os.Build;
 import android.util.Log;
-
-import org.lsposed.hiddenapibypass.HiddenApiBypass;
 
 import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -30,11 +28,6 @@ final class AdbPairingClient implements Closeable {
     private static final int KEY_MATERIAL_SIZE = 64;
 
     static {
-        try {
-            HiddenApiBypass.setHiddenApiExemptions("");
-        } catch (Throwable ignored) {
-            // Android 11 及以上通常不再需要豁免；旧版本缺少依赖时由后续反射错误明确报告。
-        }
         System.loadLibrary("adb");
     }
 
@@ -210,20 +203,14 @@ final class AdbPairingClient implements Closeable {
 
     private static byte[] exportKeyingMaterial(SSLSocket socket, String label, byte[] context,
                                                 int length) throws Exception {
-        try {
-            Class<?> conscrypt = Class.forName("com.android.org.conscrypt.Conscrypt");
-            Method method = conscrypt.getMethod("exportKeyingMaterial", SSLSocket.class,
-                    String.class, byte[].class, int.class);
-            Object result = method.invoke(null, socket, label, context, length);
-            if (!(result instanceof byte[]) || ((byte[]) result).length != length) {
-                throw new IOException("系统没有导出有效的 TLS 配对材料");
-            }
-            return (byte[]) result;
-        } catch (InvocationTargetException failure) {
-            Throwable cause = failure.getCause();
-            if (cause instanceof Exception) throw (Exception) cause;
-            throw new IOException("无法导出 TLS 配对材料", cause);
+        byte[] result = Build.VERSION.SDK_INT >= 31
+                ? SSLSockets.exportKeyingMaterial(socket, label, context, length)
+                : org.conscrypt.Conscrypt.exportKeyingMaterial(socket, label, context, length);
+        if (result == null || result.length != length) {
+            wipe(result);
+            throw new IOException("系统没有导出有效的 TLS 配对材料");
         }
+        return result;
     }
 
     @Override public void close() {

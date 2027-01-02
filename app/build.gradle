@@ -1,21 +1,21 @@
 apply plugin: 'com.android.application'
 
 android {
-    namespace 'dev.carlive'
-    compileSdk 36
+    namespace = 'dev.carlive'
+    compileSdk = 36
 
     defaultConfig {
-        applicationId 'dev.carlive'
-        minSdk 30
-        targetSdk 36
-        versionCode 2
-        versionName '0.2.0'
+        applicationId = 'dev.carlive'
+        minSdk = 30
+        targetSdk = 36
+        versionCode = 2
+        versionName = '0.2.0'
     }
 
-    buildFeatures { aidl true }
+    buildFeatures { aidl = true }
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_17
-        targetCompatibility JavaVersion.VERSION_17
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
     }
     packaging {
         resources {
@@ -26,10 +26,11 @@ android {
 }
 
 dependencies {
-    compileOnly 'androidx.annotation:annotation:1.3.0'
+    implementation 'androidx.annotation:annotation:1.11.0'
     implementation 'dev.rikka.shizuku:api:13.1.5'
     implementation 'dev.rikka.shizuku:provider:13.1.5'
     implementation 'org.bouncycastle:bcpkix-jdk18on:1.87'
-    implementation 'org.lsposed.hiddenapibypass:hiddenapibypass:6.1'
+    // Android 11 的系统 TLS 尚无公开导出接口。只为本机配对使用独立的提供程序。
+    implementation 'org.conscrypt:conscrypt-android:2.10.0'
     testImplementation 'junit:junit:4.13.2'
 }

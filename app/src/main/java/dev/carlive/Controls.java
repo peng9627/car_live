@@ -20,6 +20,8 @@ final class Controls {
 
     void reset() {
         sequence++;
+        // 暂停或断线时也要结束已经下发的按压，避免副屏继续识别长按。
+        if (downTime != 0) point(MotionEvent.ACTION_CANCEL, 0, 0, 0, 0);
         downTime = 0;
         paired = false;
         primary = 0;
@@ -27,6 +29,7 @@ final class Controls {
 
     void fromCar(int action, int firstX, int firstY, int secondX, int secondY) {
         int kind = action & 255;
+        if (downTime != 0 && (kind == MotionEvent.ACTION_DOWN || (kind >= 10 && kind <= 12))) reset();
         if (kind == 10 || kind == 11 || kind == 12) {
             int token = ++sequence;
             point(0, firstX, firstY, -1, -1);

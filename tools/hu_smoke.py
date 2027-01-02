@@ -3,8 +3,11 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import math
 import os
 from pathlib import Path
+import re
+import select
 import shutil
 import socket
 import struct
@@ -76,6 +79,22 @@ def check_pcm(media):
             return total
 
 
+def interrupt_pcm(media):
+    # 先唤醒阻塞的 recv，再等待线程池退出。
+    with contextlib.suppress(OSError):
+        media.shutdown(socket.SHUT_RDWR)
+
+
+def wait_paused(video):
+    # 消耗暂停前已排队的完整帧。连续静默超过一个心跳周期后再恢复。
+    deadline = time.monotonic() + 3
+    while select.select([video], [], [], 1.25)[0]:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("暂停后视频通道仍在发送")
+        size, _, _ = struct.unpack(">III", read_exact(video, 12))
+        read_exact(video, size)
+
+
 def capture(video, seconds, on_first_frame=None):
     frames = bytearray()
     end = time.monotonic() + seconds
@@ -83,17 +102,50 @@ def capture(video, seconds, on_first_frame=None):
     while time.monotonic() < end or not count:
         size, _, message = struct.unpack(">III", read_exact(video, 12))
         frame = read_exact(video, size)
-        if message == 0x20001 and frame:
+        # 新起流可能先收到预测帧，等到 Annex B SPS 才能独立解码这一段。
+        if message == 0x20001 and frame and (count or re.search(rb"\x00\x00\x01[\x07\x27\x47\x67]", frame)):
             frames.extend(frame)
             count += 1
-            if count == 1 and on_first_frame:
-                on_first_frame()
+            if count == 1:
+                if on_first_frame:
+                    on_first_frame()
                 end = time.monotonic() + seconds
         if time.monotonic() > end + 10 and not count:
-            raise TimeoutError("仅收到心跳，未收到视频")
+            raise TimeoutError("未收到可独立解码的视频起始帧")
         if len(frames) > 50000000:
             raise ValueError("视频过大")
     return frames, count
+
+
+def touch(control, args):
+    def tap(x, y):
+        for action in (0, 1):
+            send(control, 0x68001, fields(action, x, y))
+            time.sleep(.1)
+
+    if args.drawer:
+        # 与 Dashboard.drawGlassControls 一致，主页左侧默认只显示把手。
+        unit = min(args.width / 72, args.height / 45)
+        tap(round(1.25 * unit), args.height // 2)
+        if not args.tap:
+            # 等待控制层重绘并公布「应用」的命中区域。
+            time.sleep(.5)
+            tap(round(5.1 * unit), args.height // 2)
+    if args.tap:
+        tap(*args.tap)
+
+
+def check_drawer(before, after):
+    # 64×36 灰度缩略图。主页右下亮色快捷卡应消失，顶部中央应出现应用标题。
+    # 只比较绝对差异会把加载缓慢时的「应用 → 主页」也判成通过。
+    def card_luma(frame):
+        return sum(frame[y * 64 + x] for y in range(25, 33) for x in range(45, 60)) / 120
+
+    if card_luma(before) < 140:
+        raise RuntimeError("未取得主页基准画面，请确认处于独立桌面或延长 --seconds")
+    title = max(after[y * 64 + x] for y in range(1, 5) for x in range(29, 35))
+    if card_luma(after) > 130 or title < 55:
+        raise RuntimeError("触控后未检测到应用抽屉，请检查画面与触控")
 
 
 def inspect(data, width, height, destination):
@@ -116,14 +168,19 @@ def inspect(data, width, height, destination):
 
 
 def run(args):
+    if not math.isfinite(args.seconds) or args.seconds <= 0:
+        raise ValueError("收流时间必须是正数")
+    if args.tap and not (0 <= args.tap[0] < args.width and 0 <= args.tap[1] < args.height):
+        raise ValueError("点击位置超出车机画布")
     sdk = Path(os.getenv("ANDROID_HOME", Path.home() / "Library/Android/sdk"))
     bridge = [shutil.which("adb") or str(sdk / "platform-tools/adb"), "-s", args.serial]
     with contextlib.ExitStack() as stack:
         lanes = []
         read_timeout = max(15.0, args.seconds + 10.0)
         for remote in [7240, 8240, 9240, 9241, 9242, 9340]:
-            port = subprocess.check_output(bridge + ["forward", "tcp:0", f"tcp:{remote}"], text=True).strip()
-            stack.callback(subprocess.run, bridge + ["forward", "--remove", f"tcp:{port}"], check=False)
+            port = subprocess.check_output(bridge + ["forward", "tcp:0", f"tcp:{remote}"],
+                                           text=True, timeout=15).strip()
+            stack.callback(subprocess.run, bridge + ["forward", "--remove", f"tcp:{port}"], timeout=5)
             connection = socket.create_connection(("127.0.0.1", int(port)), 12)
             connection.settimeout(read_timeout)
             lanes.append(stack.enter_context(connection))
@@ -136,7 +193,7 @@ def run(args):
         wait_reply(command, 0x10008, mode)
         if args.pcm:
             worker = stack.enter_context(ThreadPoolExecutor(max_workers=1))
-            stack.callback(media.close)
+            stack.callback(interrupt_pcm, media)
             first_pcm = worker.submit(check_pcm, media)
         send(command, 0x18009)
         print("六通道、版本协商、视频初始化通过", flush=True)
@@ -144,20 +201,14 @@ def run(args):
         home = (lambda: send(control, 0x68008, fields(1))) if args.drawer else None
         first, count = capture(video, args.seconds, home)
         send(command, 0x1800A)
+        wait_paused(video)
         if args.pcm:
             initial_bytes = first_pcm.result(timeout=12)
             second_pcm = worker.submit(check_pcm, media)
-        time.sleep(.2)
         send(command, 0x18009)
         send(command, 0x1800B)
-        def touch():
-            horizontal, vertical = args.tap or (args.width // 24, args.height // 2)
-            if not (0 <= horizontal < args.width and 0 <= vertical < args.height):
-                raise ValueError("点击位置超出车机画布")
-            for action in (0, 1):
-                send(control, 0x68001, fields(action, horizontal, vertical))
-                time.sleep(.1)
-        second, count_after = capture(video, args.seconds, touch if args.drawer or args.tap else None)
+        gesture = (lambda: touch(control, args)) if args.drawer or args.tap else None
+        second, count_after = capture(video, args.seconds, gesture)
         send(command, 0x1800A)
         if args.pcm:
             resumed_bytes = second_pcm.result(timeout=12)
@@ -168,8 +219,8 @@ def run(args):
         after = inspect(second, args.width, args.height, args.output / "after.png" if args.output else None)
         delta = sum(abs(one - two) for one, two in zip(before, after)) / len(before)
         print(f"实际 H.264 解码 {args.width}×{args.height}，暂停前 {count} 帧，恢复后 {count_after} 帧，灰度变化 {delta:.2f}")
-        if args.drawer and delta < 3:
-            raise RuntimeError("触控后画面未明显变化")
+        if args.drawer and not args.tap:
+            check_drawer(before, after)
 
 
 if __name__ == "__main__":

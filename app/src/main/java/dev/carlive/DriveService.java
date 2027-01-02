@@ -38,6 +38,8 @@ import android.view.WindowManager;
 import android.widget.Toast;
 
 import java.io.IOException;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 public final class DriveService extends Service implements CarSession.Host, VideoPipe.Sink {
@@ -56,6 +58,8 @@ public final class DriveService extends Service implements CarSession.Host, Vide
     private long disconnectedAt;
     private volatile VideoPipe pipe;
     private volatile Cable cable;
+    private volatile int sessionGeneration;
+    private volatile int audioGeneration;
     private Surface preview;
     private Presentation presentation;
     private VirtualDisplay display;
@@ -65,9 +69,7 @@ public final class DriveService extends Service implements CarSession.Host, Vide
     private ParcelFileDescriptor descriptor;
     private PowerManager.WakeLock wake;
     private UsbAudio audio;
-    private int savedMusicVolume = -1;
-    private boolean savedMusicMuted;
-    private boolean musicMutedByService;
+    private PlaybackVolume playback;
     private boolean stopping;
     private int touches;
     private volatile String state = "准备中", transport = "USB", audioState = "系统音频";
@@ -161,15 +163,20 @@ public final class DriveService extends Service implements CarSession.Host, Vide
 
     private void startAudio() {
         try {
+            playback = new PlaybackVolume(getSystemService(AudioManager.class));
             audio = new UsbAudio(this, projection, (data, timestamp) -> {
-                if (session.active()) main.post(() -> {
-                    if (audio != null && !stopping) session.audio(data, timestamp);
+                int generation = audioGeneration;
+                Cable link = cable;
+                if (link == null || !link.mediaConnected() || !session.active()) return;
+                main.post(() -> {
+                    if (generation != audioGeneration || audio == null || stopping
+                            || link != cable || !link.mediaConnected()) return;
+                    session.audio(data, timestamp);
                 });
             }, () -> main.post(() -> {
                 if (!stopping && audio != null) audioUnavailable();
             }));
-            muteLocalPlayback();
-            audioState = musicMutedByService ? "USB PCM · 手机媒体静音" : "USB PCM · 本机媒体未静音";
+            audioState = "USB PCM · 等待车机音频";
         } catch (RuntimeException rejected) {
             audioUnavailable();
         }
@@ -278,6 +285,7 @@ public final class DriveService extends Service implements CarSession.Host, Vide
         int[] capture = Geometry.captureSize(sourceWidth, sourceHeight, 1920);
         if (capture[0] <= 0 || capture[1] <= 0) return;
         if (capture[0] == mirrorWidth && capture[1] == mirrorHeight) return;
+        controls.reset();
         int density = mirrorDensityFor(capture[0], capture[1]);
         VirtualDisplay currentDisplay = display;
         VideoPipe currentPipe = pipe;
@@ -335,11 +343,13 @@ public final class DriveService extends Service implements CarSession.Host, Vide
             usbDetached = false;
         }
         if (cable != null) cable.close();
+        pauseOutput();
         session.reset();
         transport = descriptor != null ? "USB AOA" : "USB ADB";
         state = "等待车机连接";
         LinkEvents callbacks = new LinkEvents();
         cable = callbacks.attached = new Cable(callbacks);
+        sessionGeneration = cable.generation();
         try {
             cable.start(descriptor == null ? null : descriptor.getFileDescriptor());
         } catch (IOException | RuntimeException failed) {
@@ -349,42 +359,66 @@ public final class DriveService extends Service implements CarSession.Host, Vide
                 try { descriptor.close(); } catch (IOException ignored) { }
                 descriptor = null;
             }
+            finish(failed.getMessage());
             throw failed;
         }
     }
 
     private final class LinkEvents implements Cable.Listener {
         private Cable attached;
+        // 只在读线程施加背压。不能在此丢弃尚未解析的命令、触控或跨通道的顺序边界。
+        private final Semaphore pendingInput = new Semaphore(64, true);
 
         @Override public void opened(int channel) {
             Cable owner = attached;
+            int generation = owner.generation();
             main.post(() -> {
-                if (owner != cable || stopping || usbDetached) return;
+                if (owner != cable || !owner.current(generation) || stopping || usbDetached) return;
                 if (channel == Wire.CMD) state = "已接通 · 等待协议版本";
                 if (channel == Wire.VIDEO) syncFrame();
-                if (channel == Wire.MEDIA) session.stopAudio();
+                if (channel == Wire.MEDIA) {
+                    session.stopAudio();
+                    resetPlayback();
+                }
             });
         }
 
         @Override public void receive(Wire.Packet packet, int generation) {
             Cable owner = attached;
             if (owner == null || (packet.channel() != Wire.CMD && packet.channel() != Wire.TOUCH)) return;
-            main.post(() -> {
-                if (owner != cable || !owner.current(generation) || stopping) return;
-                if (usbDetached) {
-                    owner.reset(generation, "请接入 USB 数据线");
-                    return;
+            try {
+                while (!pendingInput.tryAcquire(100, TimeUnit.MILLISECONDS)) {
+                    if (!owner.current(generation)) return;
                 }
-                try { session.receive(packet); }
-                catch (IOException invalid) { owner.reset(generation, invalid.getMessage()); }
-            });
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                owner.reset(generation, "车机读取中断");
+                return;
+            }
+            if (!main.post(() -> {
+                try { receiveOnMain(owner, packet, generation); }
+                finally { pendingInput.release(); }
+            })) pendingInput.release();
+        }
+
+        private void receiveOnMain(Cable owner, Wire.Packet packet, int generation) {
+            if (owner != cable || !owner.current(generation) || stopping) return;
+            if (usbDetached) {
+                owner.reset(generation, "请接入 USB 数据线");
+                return;
+            }
+            if (packet.channel() == Wire.CMD) sessionGeneration = generation;
+            boolean wasActive = session.active();
+            try { session.receive(packet); }
+            catch (IOException invalid) { owner.reset(generation, invalid.getMessage()); }
+            if (wasActive && !session.active()) pauseOutput();
         }
 
         @Override public void disconnected(String reason) {
             Cable owner = attached;
             main.post(() -> {
                 if (owner != cable || stopping) return;
-                controls.reset();
+                pauseOutput();
                 session.reset();
                 disconnectedAt = SystemClock.elapsedRealtime();
                 if (descriptor != null || mirror) finish(reason);
@@ -398,7 +432,13 @@ public final class DriveService extends Service implements CarSession.Host, Vide
         @Override public void run() {
             if (stopping) return;
             long now = SystemClock.elapsedRealtime();
+            cable.checkWriteTimeout(System.nanoTime());
             session.tick(now);
+            if (audio != null && playback.active()
+                    && (!session.active() || !cable.mediaConnected() || playback.stalled(now))) {
+                session.stopAudio();
+                resetPlayback();
+            }
             if (session.active()) {
                 disconnectedAt = 0;
                 if (cable.needSync() || now - lastFrameAt >= 750) syncFrame();
@@ -526,6 +566,7 @@ public final class DriveService extends Service implements CarSession.Host, Vide
                 }
             }
             if (!mirror) next.preview(preview);
+            controls.reset();
             display = mirror ? (oldDisplay != null ? oldDisplay : created)
                     : (nextHosted ? null : (oldDisplay != null ? oldDisplay : created));
             displayId = targetDisplayId;
@@ -553,7 +594,6 @@ public final class DriveService extends Service implements CarSession.Host, Vide
             if (previous != null) {
                 try { previous.close(); } catch (RuntimeException ignored) { }
             }
-            controls.reset();
             return true;
         } catch (IOException | RuntimeException unavailable) {
             boolean restored = false;
@@ -600,7 +640,7 @@ public final class DriveService extends Service implements CarSession.Host, Vide
     private boolean displayReady() {
         if (mirror) return display != null;
         if (hostedDisplay) {
-            return panels != null && panels.ready()
+            return panels != null && panels.ownsDesktop(displayId)
                     && getSystemService(DisplayManager.class).getDisplay(displayId) != null;
         }
         if (panels != null && panels.ready()) return false;
@@ -623,7 +663,7 @@ public final class DriveService extends Service implements CarSession.Host, Vide
     String details() {
         String channels = descriptor != null ? "配件通道" : cable == null ? "" : cable.channels();
         Cable link = cable;
-        String metrics = link == null ? "" : "  ·  队列 " + link.queued() + "  ·  丢帧 " + link.droppedVideo()
+        String metrics = link == null ? "" : "\n" + link.queueSummary() + "  ·  丢帧 " + link.droppedVideo()
                 + "  ·  发送错误 " + link.sendFailures();
         String capture = mirror && capturedWidth > 0 ? "  ·  手机采集 " + capturedWidth + "×" + capturedHeight : "";
         return transport + "  ·  " + width() + " × " + height() + "  ·  " + audioState + capture
@@ -640,7 +680,13 @@ public final class DriveService extends Service implements CarSession.Host, Vide
 
     @Override public void write(Wire.Packet packet) {
         Cable link = cable;
-        if (link != null && link.send(packet) && packet.id() == 0x20001) sent.incrementAndGet();
+        if (link == null || !link.send(packet, sessionGeneration)) return;
+        if (packet.id() == 0x20001) sent.incrementAndGet();
+        if (packet.id() == 0x30006 && audio != null) {
+            // 仅在 PCM 能进入当前媒体通道时静音，未连接时保留手机输出。
+            boolean muted = playback.onPcm(SystemClock.elapsedRealtime());
+            audioState = muted ? "USB PCM · 手机媒体静音" : "USB PCM · 本机媒体未静音";
+        }
     }
 
     @Override public void status(String message) { state = message; }
@@ -651,7 +697,8 @@ public final class DriveService extends Service implements CarSession.Host, Vide
     }
 
     @Override public void frame(VideoPipe source, byte[] data, long timeUs) {
-        if (source == pipe && session.active()) {
+        synchronized (session) {
+            if (source != pipe || !session.active()) return;
             lastFrameAt = SystemClock.elapsedRealtime();
             session.video(data, (int) (timeUs / 1000L));
         }
@@ -659,6 +706,12 @@ public final class DriveService extends Service implements CarSession.Host, Vide
 
     @Override public void error(VideoPipe source, String reason) {
         main.post(() -> { if (source == pipe) finish(reason); });
+    }
+
+    @Override public void refreshPreview(VideoPipe source) {
+        main.post(() -> {
+            if (!stopping && pipe == source && board != null) board.invalidate();
+        });
     }
 
     @Override public void touch(int action, int firstX, int firstY, int secondX, int secondY) {
@@ -670,7 +723,8 @@ public final class DriveService extends Service implements CarSession.Host, Vide
         if (stopping) return;
         if (board != null && board.getWidth() > 0) {
             board.dispatchTouchEvent(event);
-        } else if (allowInput && session.active() && MirrorGestures.connected != null) {
+        } else if (allowInput && MirrorGestures.connected != null
+                && (event.getActionMasked() == MotionEvent.ACTION_CANCEL || session.active())) {
             Point phone = new Point();
             if (capturedWidth > 0 && capturedHeight > 0) {
                 phone.set(capturedWidth, capturedHeight);
@@ -719,11 +773,22 @@ public final class DriveService extends Service implements CarSession.Host, Vide
         Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
     }
 
+    private void pauseOutput() {
+        controls.reset();
+        resetPlayback();
+    }
+
+    private void resetPlayback() {
+        audioGeneration++;
+        if (playback != null) playback.restore();
+        if (audio != null) audioState = "USB PCM · 等待车机音频";
+    }
+
     private void stopAudio() {
         session.stopAudio();
+        resetPlayback();
         if (audio != null) audio.close();
         audio = null;
-        restoreLocalPlayback();
     }
 
     private void acquireWakeLock() {
@@ -735,51 +800,10 @@ public final class DriveService extends Service implements CarSession.Host, Vide
         if (!wake.isHeld()) wake.acquire(10 * 60 * 1000L);
     }
 
-    private void muteLocalPlayback() {
-        if (musicMutedByService) return;
-        AudioManager manager = getSystemService(AudioManager.class);
-        if (manager == null) return;
-        savedMusicVolume = manager.getStreamVolume(AudioManager.STREAM_MUSIC);
-        savedMusicMuted = manager.isStreamMute(AudioManager.STREAM_MUSIC);
-        if (savedMusicMuted || savedMusicVolume <= 0) return;
-        try {
-            manager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0);
-            if (manager.getStreamVolume(AudioManager.STREAM_MUSIC) > 0) {
-                manager.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0);
-            }
-            musicMutedByService = manager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0;
-        } catch (RuntimeException rejected) {
-            android.util.Log.w("CarLive", "手机媒体静音失败", rejected);
-            savedMusicVolume = -1;
-        }
-    }
-
-    private void restoreLocalPlayback() {
-        if (!musicMutedByService) {
-            savedMusicVolume = -1;
-            return;
-        }
-        AudioManager manager = getSystemService(AudioManager.class);
-        try {
-            if (manager != null) {
-                if (!savedMusicMuted) {
-                    manager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
-                    if (savedMusicVolume >= 0) manager.setStreamVolume(AudioManager.STREAM_MUSIC,
-                            savedMusicVolume, 0);
-                }
-            }
-        } catch (RuntimeException rejected) {
-            android.util.Log.w("CarLive", "恢复手机媒体音量失败", rejected);
-        } finally {
-            musicMutedByService = false;
-            savedMusicVolume = -1;
-            savedMusicMuted = false;
-        }
-    }
-
     void finish(String result) {
         if (stopping) return;
         lastResult = result == null ? "连接已结束" : result;
+        pauseOutput();
         stopping = true;
         capturedWidth = 0;
         capturedHeight = 0;

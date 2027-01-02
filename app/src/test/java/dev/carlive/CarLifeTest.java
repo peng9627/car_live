@@ -309,8 +309,13 @@ public class CarLifeTest implements CarSession.Host {
         assertFalse(Geometry.fit(0, 2400, 1280, 720).map(1, 1, new float[2]));
         assertEquals(1919, Geometry.scaled(10000, 1920, true), 0);
         assertEquals(959.5, Geometry.scaled(5000, 1920, true), .01);
-        assertEquals(816, Geometry.split(1280,720,60));
-        assertEquals(700, Geometry.split(1280,720,50));
+    }
+
+    @Test public void splitUsesFullDesktopUnderFloatingControls() {
+        assertEquals(768, Geometry.split(1280, 60));
+        assertEquals(640, Geometry.split(1280, 50));
+        assertEquals(480, Geometry.split(800, 60));
+        assertEquals(960, Geometry.split(1921, 50));
     }
 
     @Test public void mirrorCaptureKeepsPhoneAspectWithinEncodeLimit() {
